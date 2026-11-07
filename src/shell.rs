@@ -55,7 +55,7 @@ pub fn kill_running_shells() {
     print_info("Stopping existing desktop shell processes...");
     let targets = [
         "qs", "quickshell", ".quickshell-wra", "caelestia-shell", "dms", "dms-greeter", "dgop",
-        "cava", "noctalia-shell",
+        "cava", "noctalia", "noctalia-shell",
     ];
     for target in targets {
         let _ = Command::new("pkill")
@@ -177,7 +177,9 @@ pub fn spawn_shell(shell: &str) -> anyhow::Result<()> {
             }
         }
         "noctalia" => {
-            if command_exists("noctalia-shell") {
+            if command_exists("noctalia") {
+                Command::new("noctalia")
+            } else if command_exists("noctalia-shell") {
                 Command::new("noctalia-shell")
             } else {
                 let mut c = Command::new("qs");

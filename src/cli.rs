@@ -113,12 +113,20 @@ pub enum Commands {
     #[command(name = "love", alias = "luv", alias = "heart")]
     Love,
 
-    /// Play the mini animation easter egg (mini-orbit or mini-heart)
-    #[command(name = "mini", alias = "mini-orbit", alias = "orbt")]
+    /// Play the mini animation easter egg (heart)
+    #[command(name = "mini")]
     Mini {
-        /// Variant: "orbit" or "heart" / "love" / "<3" / "luv"
+        /// Variant: "heart" / "love" / "<3" / "luv"
         #[arg(default_value = "orbit")]
         variant: Option<String>,
+    },
+
+    /// Animated system fetch (OrbitOS specs & 3D orbit simulation)
+    #[command(name = "fetch", alias = "orbitfetch")]
+    Fetch {
+        /// Keep running in an infinite loop like a screensaver
+        #[arg(short = 'l', long = "loop")]
+        keep_looping: bool,
     },
 }
 

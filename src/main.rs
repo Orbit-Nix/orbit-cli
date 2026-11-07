@@ -4,6 +4,7 @@ mod animation;
 mod chats;
 mod cli;
 mod distro;
+mod fetch;
 mod install;
 pub mod installer;
 mod proto;
@@ -31,20 +32,9 @@ fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
 
-    let prog_name = args.first()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("orbit");
-
-    let is_orbt = prog_name == "orbt" || prog_name.ends_with("/orbt");
-
-    // Animations / Easter eggs when ran with no argument (orbit or orbt)
+    // Animations / Easter eggs when ran with no argument
     if args.len() <= 1 {
-        if is_orbt {
-            return animation::play_animation(animation::AnimationType::MiniOrbit);
-        } else {
-            return animation::play_animation(animation::AnimationType::Orbit);
-        }
+        return animation::play_animation(animation::AnimationType::Orbit);
     }
 
     // Case 2: Early easter egg interception and legacy rebuild argument support
@@ -52,12 +42,12 @@ fn main() -> anyhow::Result<()> {
         let first_arg = args[1].as_str();
 
         match first_arg {
+            "fetch" | "orbitfetch" => {
+                let keep_looping = args.iter().any(|a| a == "-l" || a == "--loop");
+                return fetch::run_fetch(keep_looping);
+            }
             "love" | "luv" | "<3" | "heart" => {
-                if is_orbt {
-                    return animation::play_animation(animation::AnimationType::MiniHeart);
-                } else {
-                    return animation::play_animation(animation::AnimationType::Heart);
-                }
+                return animation::play_animation(animation::AnimationType::Heart);
             }
             "mini-love" | "mini-luv" | "mini-heart" | "minilove" | "miniluv" | "miniheart" => {
                 return animation::play_animation(animation::AnimationType::MiniHeart);
@@ -69,24 +59,11 @@ fn main() -> anyhow::Result<()> {
                             return animation::play_animation(animation::AnimationType::MiniHeart);
                         }
                         _ => {
-                            return animation::play_animation(animation::AnimationType::MiniOrbit);
+                            return animation::play_animation(animation::AnimationType::Orbit);
                         }
                     }
                 }
-                return animation::play_animation(animation::AnimationType::MiniOrbit);
-            }
-            "orbt" => {
-                if let Some(second_arg) = args.get(2).map(|s| s.as_str()) {
-                    match second_arg {
-                        "love" | "luv" | "<3" | "heart" => {
-                            return animation::play_animation(animation::AnimationType::MiniHeart);
-                        }
-                        _ => {
-                            return animation::play_animation(animation::AnimationType::MiniOrbit);
-                        }
-                    }
-                }
-                return animation::play_animation(animation::AnimationType::MiniOrbit);
+                return animation::play_animation(animation::AnimationType::Orbit);
             }
             "orbit" => {
                 if let Some(second_arg) = args.get(2).map(|s| s.as_str()) {
@@ -244,15 +221,14 @@ fn main() -> anyhow::Result<()> {
         Some(Commands::Install { config }) => {
             install::install_orbit(config.as_deref())?;
         }
+        Some(Commands::Fetch { keep_looping }) => {
+            fetch::run_fetch(keep_looping)?;
+        }
         Some(Commands::Orbit) => {
             animation::play_animation(animation::AnimationType::Orbit)?;
         }
         Some(Commands::Love) => {
-            if is_orbt {
-                animation::play_animation(animation::AnimationType::MiniHeart)?;
-            } else {
-                animation::play_animation(animation::AnimationType::Heart)?;
-            }
+            animation::play_animation(animation::AnimationType::Heart)?;
         }
         Some(Commands::Mini { variant }) => {
             match variant.as_deref() {
@@ -260,16 +236,12 @@ fn main() -> anyhow::Result<()> {
                     animation::play_animation(animation::AnimationType::MiniHeart)?;
                 }
                 _ => {
-                    animation::play_animation(animation::AnimationType::MiniOrbit)?;
+                    animation::play_animation(animation::AnimationType::Orbit)?;
                 }
             }
         }
         None => {
-            if is_orbt {
-                animation::play_animation(animation::AnimationType::MiniOrbit)?;
-            } else {
-                animation::play_animation(animation::AnimationType::Orbit)?;
-            }
+            animation::play_animation(animation::AnimationType::Orbit)?;
         }
     }
 
