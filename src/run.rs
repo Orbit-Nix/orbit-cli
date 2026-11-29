@@ -176,7 +176,7 @@ fn resolve_flake(flake_ref: &str) -> Result<Option<String>> {
         return Ok(Some(format!("{}#{}", flake_ref, names[0])));
     }
     println!();
-    for (i, n) in names.iter().enumerate() {
+    for (i, n) in names.iter().enumerate().rev() {
         println!("{:>3} {}", (i + 1).to_string().bold().green(), n.bold().white());
     }
     println!();
@@ -208,7 +208,8 @@ fn flake_prog_name(flake_ref: &str) -> String {
 
 fn print_candidates(cands: &[Candidate]) {
     println!();
-    for (i, c) in cands.iter().enumerate() {
+    // yay-style: best match (n° 1) sits at the bottom, right above the prompt.
+    for (i, c) in cands.iter().enumerate().rev() {
         let num = (i + 1).to_string().bold().green();
         match c {
             Candidate::Nixpkgs(pkg) => {
