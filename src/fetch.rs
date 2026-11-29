@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyEventKind},
     execute,
     terminal,
 };
@@ -94,9 +94,19 @@ impl SystemSpecs {
         };
 
         // Shell
-        let shell = std::env::var("SHELL")
-            .map(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(p))
-            .unwrap_or_else(|_| "fish".to_string());
+        // Prefer the shell that actually launched us (parent process); $SHELL is
+        // only the login shell and is wrong when fish is started by the terminal.
+        let parent_shell = fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|st| st.rsplit(')').next().and_then(|r| r.split_whitespace().nth(1)).map(str::to_string))
+            .and_then(|ppid| fs::read_to_string(format!("/proc/{}/comm", ppid)).ok())
+            .map(|c| c.trim().trim_start_matches('-').to_string())
+            .filter(|c| matches!(c.as_str(), "fish" | "bash" | "zsh" | "nu" | "sh" | "dash" | "ksh" | "elvish" | "xonsh" | "tcsh"));
+        let shell = parent_shell.unwrap_or_else(|| {
+            std::env::var("SHELL")
+                .map(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(p))
+                .unwrap_or_else(|_| "fish".to_string())
+        });
 
         // WM / Desktop
         let wm = if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
@@ -227,128 +237,150 @@ impl SystemSpecs {
     }
 }
 
+/// Truncate to `max` visible columns, leaving ANSI escape sequences intact.
+fn visible_truncate(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut width = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            out.push(c);
+            for n in chars.by_ref() {
+                out.push(n);
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if width >= max {
+            continue;
+        }
+        out.push(c);
+        width += 1;
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+fn render_rows(frame: &[Vec<char>], info_lines: &[String], cols: usize, sim_w: usize) -> Vec<String> {
+    // "  " + sim + "   " + info; keep every row strictly narrower than the
+    // terminal so nothing wraps (wrapping breaks the cursor-up redraw).
+    let info_max = cols.saturating_sub(sim_w + 5 + 1);
+    frame
+        .iter()
+        .enumerate()
+        .map(|(y, row_chars)| {
+            let mut left = String::with_capacity(sim_w * 4);
+            left.push_str("\x1b[36m");
+            for &ch in row_chars {
+                match ch {
+                    '.' => left.push_str("\x1b[2;34m.\x1b[0m\x1b[36m"),
+                    '[' | ']' | 'v' | '=' | '#' | '0' | 'O' | '@' | '8' | 'X' | 'H' | '%' => {
+                        left.push_str("\x1b[1;37m");
+                        left.push(ch);
+                        left.push_str("\x1b[0m\x1b[36m");
+                    }
+                    _ => left.push(ch),
+                }
+            }
+            left.push_str("\x1b[0m");
+            let right = info_lines.get(y).map(|s| visible_truncate(s, info_max)).unwrap_or_default();
+            format!("\r  {}   {}\x1b[K", left, right)
+        })
+        .collect()
+}
+
+/// A freshly opened window is often resized by the compositor (tiling) right
+/// after the shell starts. Wait briefly for the size to settle.
+fn wait_for_stable_size() -> (u16, u16) {
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let mut last = terminal::size().unwrap_or((80, 24));
+    let mut stable_since = Instant::now();
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        let now = terminal::size().unwrap_or(last);
+        if now != last {
+            last = now;
+            stable_since = Instant::now();
+        } else if stable_since.elapsed() >= Duration::from_millis(100) {
+            break;
+        }
+    }
+    last
+}
+
 pub fn run_fetch(keep_looping: bool) -> Result<()> {
     let specs = SystemSpecs::collect();
     let info_lines = specs.to_lines();
     let sim = OrbitSimulation::new();
-
-    let (term_cols, _) = terminal::size().unwrap_or((80, 24));
-    let sim_w: usize = if term_cols < 65 { 20 } else { 34 };
-    let sim_h: usize = 14;
-
     let mut stdout = stdout();
 
-    // Enable raw mode so any key press exits immediately without buffering
-    let raw_enabled = terminal::enable_raw_mode().is_ok();
-    let _ = execute!(stdout, Hide);
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let (cols, rows) = if interactive { wait_for_stable_size() } else { (100, 24) };
+    // Some ptys report 0x0; treat that as a normal-size terminal.
+    let cols = if cols == 0 { 100 } else { cols as usize };
+    let sim_w: usize = if cols < 65 { 20 } else { 34 };
+    let sim_h: usize = 14;
 
-    // Pre-allocate space in terminal scrollback cleanly
-    for _ in 0..sim_h {
-        let _ = writeln!(stdout);
-    }
-    let _ = write!(stdout, "\x1b[{}A\r", sim_h);
-    let _ = stdout.flush();
-
-    let start_time = Instant::now();
+    // Animate only when we can do it safely: a real terminal tall enough that
+    // the block never scrolls mid-redraw.
+    let animate = interactive && (rows as usize) > sim_h + 1;
     let mut t: f64 = 0.0;
-    let target_duration = Duration::from_millis(2200);
 
-    let mut last_frame = Vec::new();
+    if animate {
+        let raw_enabled = terminal::enable_raw_mode().is_ok();
+        let _ = execute!(stdout, Hide);
 
-    loop {
-        // Check for user exit (any key press)
-        if event::poll(Duration::from_millis(0)).unwrap_or(false) {
-            if let Ok(Event::Key(key)) = event::read() {
-                if key.kind == KeyEventKind::Press {
-                    if key.code == KeyCode::Char('c') && key.modifiers.contains(event::KeyModifiers::CONTROL) {
-                        break;
-                    }
-                    // Any key press exits the animation smoothly
-                    break;
-                }
-            }
-        }
-
-        // Check timeout if not in screensaver loop mode
-        if !keep_looping && start_time.elapsed() >= target_duration {
-            break;
-        }
-
-        let frame = sim.render(sim_w, sim_h, t);
-        last_frame = frame.clone();
-
-        for y in 0..sim_h {
-            let row_chars = &frame[y];
-            let mut left_str = String::with_capacity(sim_w * 4);
-            left_str.push_str("\x1b[36m"); // Cyan accent for orbit
-
-            for &ch in row_chars {
-                match ch {
-                    '.' => {
-                        left_str.push_str("\x1b[2;34m.\x1b[0m\x1b[36m"); // faint blue orbit trail
-                    }
-                    '[' | ']' | 'v' | '=' | '#' | '0' | 'O' | '@' | '8' | 'X' | 'H' | '%' => {
-                        left_str.push_str("\x1b[1;37m"); // bright white craft
-                        left_str.push(ch);
-                        left_str.push_str("\x1b[0m\x1b[36m");
-                    }
-                    _ => {
-                        left_str.push(ch);
-                    }
-                }
-            }
-            left_str.push_str("\x1b[0m");
-
-            let right = info_lines.get(y).map(|s| s.as_str()).unwrap_or("");
-            let _ = write!(stdout, "\r  {}   {}\x1b[K\r\n", left_str, right);
-        }
-
-        let _ = write!(stdout, "\x1b[{}A\r", sim_h);
+        // Reserve space (may scroll once, before any redraw happens).
+        let _ = write!(stdout, "{}\x1b[{}A\r", "\r\n".repeat(sim_h), sim_h);
         let _ = stdout.flush();
 
-        t += 0.06;
-        std::thread::sleep(Duration::from_millis(33)); // ~30 FPS
-    }
+        let start_time = Instant::now();
+        let target_duration = Duration::from_millis(2200);
+        let start_size = terminal::size().ok();
 
-    // Final clean print without resetting cursor back up so it remains in scrollback
-    let final_frame = if last_frame.is_empty() {
-        sim.render(sim_w, sim_h, t)
-    } else {
-        last_frame
-    };
-
-    for y in 0..sim_h {
-        let row_chars = &final_frame[y];
-        let mut left_str = String::with_capacity(sim_w * 4);
-        left_str.push_str("\x1b[36m");
-
-        for &ch in row_chars {
-            match ch {
-                '.' => {
-                    left_str.push_str("\x1b[2;34m.\x1b[0m\x1b[36m");
-                }
-                '[' | ']' | 'v' | '=' | '#' | '0' | 'O' | '@' | '8' | 'X' | 'H' | '%' => {
-                    left_str.push_str("\x1b[1;37m");
-                    left_str.push(ch);
-                    left_str.push_str("\x1b[0m\x1b[36m");
-                }
-                _ => {
-                    left_str.push(ch);
+        loop {
+            if event::poll(Duration::from_millis(0)).unwrap_or(false) {
+                if let Ok(Event::Key(key)) = event::read() {
+                    if key.kind == KeyEventKind::Press {
+                        break;
+                    }
                 }
             }
-        }
-        left_str.push_str("\x1b[0m");
+            if !keep_looping && start_time.elapsed() >= target_duration {
+                break;
+            }
+            // Resized mid-animation: relative cursor math is no longer valid.
+            if terminal::size().ok() != start_size {
+                break;
+            }
 
-        let right = info_lines.get(y).map(|s| s.as_str()).unwrap_or("");
-        let _ = write!(stdout, "\r  {}   {}\x1b[K\r\n", left_str, right);
+            let frame = sim.render(sim_w, sim_h, t);
+            let block = render_rows(&frame, &info_lines, cols, sim_w).join("\r\n");
+            let _ = write!(stdout, "{}\r\x1b[{}A", block, sim_h - 1);
+            let _ = stdout.flush();
+
+            t += 0.06;
+            std::thread::sleep(Duration::from_millis(33));
+        }
+
+        // Clear whatever the animation left so the final print is the only copy.
+        let _ = write!(stdout, "\r\x1b[J");
+        let _ = execute!(stdout, Show);
+        if raw_enabled {
+            let _ = terminal::disable_raw_mode();
+        }
     }
 
-    let _ = execute!(stdout, Show);
-    if raw_enabled {
-        let _ = terminal::disable_raw_mode();
+    // Final static print, sized to the terminal as it is now.
+    let cols = if interactive { terminal::size().ok().filter(|(c, _)| *c > 0).map(|(c, _)| c as usize).unwrap_or(cols) } else { cols };
+    let sim_w: usize = if cols < 65 { 20 } else { 34 };
+    let frame = sim.render(sim_w, sim_h, t);
+    for row in render_rows(&frame, &info_lines, cols, sim_w) {
+        let _ = write!(stdout, "{}\r\n", row);
     }
     let _ = writeln!(stdout);
     let _ = stdout.flush();
-
     Ok(())
 }
