@@ -38,14 +38,14 @@ pub enum Commands {
     /// Search and drop into nix-shell with package(s) installed (yay-style selection)
     #[command(name = "run")]
     Run {
-        /// Package name or search query
+        /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL)
         query: String,
     },
 
     /// Search, install, and immediately launch GUI application(s)
     #[command(name = "run-gui")]
     RunGui {
-        /// Package name or search query
+        /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL)
         query: String,
     },
 

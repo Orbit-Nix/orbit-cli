@@ -1,5 +1,6 @@
 // OrbitOS — Unified system rebuilder, sync, package runner, and secret management CLI
 
+mod flakes;
 mod animation;
 mod chats;
 mod cli;

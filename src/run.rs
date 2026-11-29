@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde::Deserialize;
 
+use crate::flakes;
 use crate::util::{print_err, print_info, print_step, print_warn, run_interactive};
 
 //=========================================#
@@ -139,118 +140,215 @@ fn parse_selection(input: &str, max_len: usize) -> Vec<usize> {
 //            RUN HANDLER                  #
 //=========================================#
 
-// Interactive search, selection, and launch runner
-pub fn handle_run(query: &str, is_gui: bool) -> Result<()> {
-    print_step(&format!("Searching for packages matching '{}'...", query.cyan()));
+/// One selectable entry: a nixpkgs attribute or a flake ref.
+enum Candidate {
+    Nixpkgs(SearchResult),
+    Flake(flakes::FlakeHit),
+}
 
-    let results = query_packages(query)?;
-    if results.is_empty() {
-        print_warn(&format!("No packages found matching '{}'.", query));
-        return Ok(());
+/// What the user ended up choosing, ready to hand to nix.
+enum Choice {
+    Nixpkgs { attr: String, main_prog: String },
+    Flake { flake_ref: String, main_prog: String },
+}
+
+fn prompt_line(msg: &str) -> Option<String> {
+    print!("{}{} {} ", "[🗣? 🚀]".bold(), "⤷".bold(), msg.bold().cyan());
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).is_err() || input.trim().is_empty() {
+        return None;
     }
+    Some(input.trim().to_string())
+}
 
+/// For a flake without `#pkg`: use its default, or let the user pick a package.
+fn resolve_flake(flake_ref: &str) -> Result<Option<String>> {
+    if flake_ref.contains('#') {
+        return Ok(Some(flake_ref.to_string()));
+    }
+    print_step(&format!("Inspecting flake {}...", flake_ref.cyan()));
+    let (has_default, names) = flakes::flake_packages(flake_ref);
+    if has_default || names.is_empty() {
+        return Ok(Some(flake_ref.to_string()));
+    }
+    if names.len() == 1 {
+        return Ok(Some(format!("{}#{}", flake_ref, names[0])));
+    }
     println!();
-    // Render styled results yay-style in 1..N order
-    for (i, pkg) in results.iter().enumerate() {
+    for (i, n) in names.iter().enumerate() {
+        println!("{:>3} {}", (i + 1).to_string().bold().green(), n.bold().white());
+    }
+    println!();
+    let Some(input) = prompt_line("Flake has several packages. Enter n° to use:") else {
+        print_info("No selection made. Aborted.");
+        return Ok(None);
+    };
+    match parse_selection(&input, names.len()).first() {
+        Some(&i) => Ok(Some(format!("{}#{}", flake_ref, names[i]))),
+        None => {
+            print_err("Invalid selection. Aborted.");
+            Ok(None)
+        }
+    }
+}
+
+/// Best guess at the binary name of a flake ref: `#pkg`, else the repo name.
+fn flake_prog_name(flake_ref: &str) -> String {
+    if let Some((_, pkg)) = flake_ref.split_once('#') {
+        return pkg.rsplit('.').next().unwrap_or(pkg).to_string();
+    }
+    flake_ref
+        .trim_end_matches('/')
+        .rsplit(|c| c == '/' || c == ':')
+        .next()
+        .unwrap_or(flake_ref)
+        .to_string()
+}
+
+fn print_candidates(cands: &[Candidate]) {
+    println!();
+    for (i, c) in cands.iter().enumerate() {
         let num = (i + 1).to_string().bold().green();
-        let attr_name = pkg.package_attr_name.as_deref().unwrap_or("unknown");
-        let version = pkg.package_pversion.as_deref().unwrap_or("");
-        let main_prog = pkg.package_mainProgram.as_deref();
-        let installed = is_installed(attr_name, main_prog);
-
-        let status_badge = if installed {
-            format!(" [{}]", "installed".bold().green())
-        } else {
-            "".to_string()
-        };
-
-        let ver_str = if !version.is_empty() {
-            format!(" ({})", version.yellow())
-        } else {
-            "".to_string()
-        };
-
-        println!(
-            "{:>3} {} <{}>{}{}",
-            num,
-            attr_name.bold().white(),
-            "nixpkgs".cyan(),
-            ver_str,
-            status_badge
-        );
-
-        if let Some(desc) = &pkg.package_description {
-            let trimmed_desc = desc.trim();
-            if !trimmed_desc.is_empty() {
-                println!("    {} {}", "⤷".cyan(), trimmed_desc.dimmed());
+        match c {
+            Candidate::Nixpkgs(pkg) => {
+                let attr_name = pkg.package_attr_name.as_deref().unwrap_or("unknown");
+                let version = pkg.package_pversion.as_deref().unwrap_or("");
+                let installed = is_installed(attr_name, pkg.package_mainProgram.as_deref());
+                let badge = if installed { format!(" [{}]", "installed".bold().green()) } else { String::new() };
+                let ver = if version.is_empty() { String::new() } else { format!(" ({})", version.yellow()) };
+                println!("{:>3} {} <{}>{}{}", num, attr_name.bold().white(), "nixpkgs".cyan(), ver, badge);
+                if let Some(desc) = pkg.package_description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                    println!("    {} {}", "⤷".cyan(), desc.dimmed());
+                }
+            }
+            Candidate::Flake(hit) => {
+                let src = if hit.alias { "alias".magenta() } else { "github".magenta() };
+                let stars = if hit.stars > 0 { format!(" ★{}", hit.stars).yellow().to_string() } else { String::new() };
+                let mine = if hit.owned { format!(" [{}]", "yours".bold().blue()) } else { String::new() };
+                println!("{:>3} {} <{}>{}{}", num, hit.name.bold().white(), src, stars, mine);
+                let desc = hit.description.clone().unwrap_or_else(|| hit.flake_ref.clone());
+                if !desc.trim().is_empty() {
+                    println!("    {} {}", "⤷".cyan(), desc.trim().dimmed());
+                }
             }
         }
     }
-
     println!();
-    print!(
-        "{}{} {} ",
-        "[🗣? 🚀]".bold(),
-        "⤷".bold(),
-        "Enter n° of package(s) to run (e.g. 1 2 3, 1-3, or ^C to abort):".bold().cyan()
-    );
-    let _ = io::stdout().flush();
+}
 
-    let mut input = String::new();
-    if io::stdin().read_line(&mut input).is_err() || input.trim().is_empty() {
-        print_info("No selection made. Aborted.");
+fn launch(choices: &[Choice], is_gui: bool) -> Result<()> {
+    let names: Vec<&str> = choices
+        .iter()
+        .map(|c| match c {
+            Choice::Nixpkgs { attr, .. } => attr.as_str(),
+            Choice::Flake { flake_ref, .. } => flake_ref.as_str(),
+        })
+        .collect();
+    print_step(&format!("Preparing environment with package(s): {}...", names.join(", ").bold().green()));
+
+    let all_nixpkgs = choices.iter().all(|c| matches!(c, Choice::Nixpkgs { .. }));
+    let first_prog = match &choices[0] {
+        Choice::Nixpkgs { main_prog, .. } | Choice::Flake { main_prog, .. } => main_prog.clone(),
+    };
+
+    // Single flake in GUI mode: `nix run` honours the flake's own apps/mainProgram.
+    if is_gui && choices.len() == 1 {
+        if let Choice::Flake { flake_ref, .. } = &choices[0] {
+            print_step(&format!("Launching '{}'...", flake_ref.bold().green()));
+            return run_interactive(Command::new("nix").arg("run").arg(flake_ref));
+        }
+    }
+
+    let mut cmd = if all_nixpkgs {
+        // Keep the original channel-based path for plain nixpkgs selections.
+        let mut c = Command::new("nix-shell");
+        c.arg("-p");
+        for ch in choices {
+            if let Choice::Nixpkgs { attr, .. } = ch {
+                c.arg(attr);
+            }
+        }
+        if is_gui {
+            c.arg("--run").arg(&first_prog);
+        }
+        c
+    } else {
+        let mut c = Command::new("nix");
+        c.arg("shell");
+        for ch in choices {
+            match ch {
+                Choice::Nixpkgs { attr, .. } => c.arg(format!("nixpkgs#{}", attr)),
+                Choice::Flake { flake_ref, .. } => c.arg(flake_ref),
+            };
+        }
+        if is_gui {
+            c.arg("--command").arg(&first_prog);
+        }
+        c
+    };
+
+    if is_gui {
+        print_step(&format!("Launching GUI application '{}'...", first_prog.bold().green()));
+    } else {
+        print_step("Entering shell environment (type 'exit' or press Ctrl+D to return)...");
+    }
+    run_interactive(&mut cmd)
+}
+
+// Interactive search, selection, and launch runner
+pub fn handle_run(query: &str, is_gui: bool) -> Result<()> {
+    // 1. Explicit flake refs and exact aliases skip searching entirely.
+    if let Some(flake_ref) = flakes::explicit_ref(query).or_else(|| flakes::exact_alias(query)) {
+        let Some(flake_ref) = resolve_flake(&flake_ref)? else { return Ok(()) };
+        let main_prog = flake_prog_name(&flake_ref);
+        return launch(&[Choice::Flake { flake_ref, main_prog }], is_gui);
+    }
+
+    // 2. Search nixpkgs and GitHub flakes side by side.
+    print_step(&format!("Searching nixpkgs and GitHub flakes for '{}'...", query.cyan()));
+    let q = query.to_string();
+    let gh = std::thread::spawn(move || flakes::find(&q));
+    let nix_results = query_packages(query).unwrap_or_default();
+    let flake_results = gh.join().unwrap_or_default();
+
+    let mut cands: Vec<Candidate> = Vec::new();
+    // Aliases and your own repos lead; then nixpkgs; then other GitHub flakes.
+    let (top, rest): (Vec<_>, Vec<_>) = flake_results.into_iter().partition(|h| h.alias || h.owned);
+    cands.extend(top.into_iter().map(Candidate::Flake));
+    cands.extend(nix_results.into_iter().map(Candidate::Nixpkgs));
+    cands.extend(rest.into_iter().map(Candidate::Flake));
+
+    if cands.is_empty() {
+        print_warn(&format!("No packages or flakes found matching '{}'.", query));
         return Ok(());
     }
 
-    let selected_indices = parse_selection(input.trim(), results.len());
-    if selected_indices.is_empty() {
+    print_candidates(&cands);
+    let Some(input) = prompt_line("Enter n° of package(s) to run (e.g. 1 2 3, 1-3, or ^C to abort):") else {
+        print_info("No selection made. Aborted.");
+        return Ok(());
+    };
+    let selected = parse_selection(&input, cands.len());
+    if selected.is_empty() {
         print_err("Invalid selection. Aborted.");
         return Ok(());
     }
 
-    let mut chosen_attrs: Vec<String> = Vec::new();
-    let mut first_main_prog: Option<String> = None;
-
-    for &idx in &selected_indices {
-        let pkg = &results[idx];
-        let attr = pkg.package_attr_name.clone().unwrap_or_else(|| "unknown".to_string());
-        if first_main_prog.is_none() {
-            first_main_prog = pkg.package_mainProgram.clone().or_else(|| Some(attr.clone()));
+    let mut choices = Vec::new();
+    for idx in selected {
+        match &cands[idx] {
+            Candidate::Nixpkgs(pkg) => {
+                let attr = pkg.package_attr_name.clone().unwrap_or_else(|| "unknown".to_string());
+                let main_prog = pkg.package_mainProgram.clone().unwrap_or_else(|| attr.clone());
+                choices.push(Choice::Nixpkgs { attr, main_prog });
+            }
+            Candidate::Flake(hit) => {
+                let Some(flake_ref) = resolve_flake(&hit.flake_ref)? else { return Ok(()) };
+                let main_prog = flake_prog_name(&flake_ref);
+                choices.push(Choice::Flake { flake_ref, main_prog });
+            }
         }
-        chosen_attrs.push(attr);
     }
-
-    let chosen_str = chosen_attrs.join(", ");
-    print_step(&format!(
-        "Preparing environment with package(s): {}...",
-        chosen_str.bold().green()
-    ));
-
-    if is_gui {
-        // Automatically launch the main application program
-        let prog_to_run = first_main_prog.unwrap_or_else(|| chosen_attrs[0].clone());
-        print_step(&format!("Launching GUI application '{}'...", prog_to_run.bold().green()));
-
-        let mut shell_cmd = Command::new("nix-shell");
-        shell_cmd.arg("-p");
-        for attr in &chosen_attrs {
-            shell_cmd.arg(attr);
-        }
-        shell_cmd.arg("--run").arg(&prog_to_run);
-
-        run_interactive(&mut shell_cmd)?;
-    } else {
-        // Drop user into interactive nix-shell with all selected packages installed
-        print_step("Entering nix-shell environment (type 'exit' or press Ctrl+D to return)...");
-
-        let mut shell_cmd = Command::new("nix-shell");
-        shell_cmd.arg("-p");
-        for attr in &chosen_attrs {
-            shell_cmd.arg(attr);
-        }
-
-        run_interactive(&mut shell_cmd)?;
-    }
-
-    Ok(())
+    launch(&choices, is_gui)
 }
