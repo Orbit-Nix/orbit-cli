@@ -703,7 +703,7 @@ fn render_answer_widget(frame: &mut Frame, area: Rect, state: &InstallerState) {
                 }
 
                 HostSubStep::Shell => {
-                    let shells = [DesktopShell::End4Pc, DesktopShell::Midnight, DesktopShell::Dms, DesktopShell::None];
+                    let shells = [DesktopShell::End4Pc, DesktopShell::Midnight, DesktopShell::Dms, DesktopShell::IiVynx, DesktopShell::Noctalia, DesktopShell::None];
                     let items: Vec<ListItem> = shells
                         .iter()
                         .map(|s| {
@@ -804,6 +804,14 @@ fn render_answer_widget(frame: &mut Frame, area: Rect, state: &InstallerState) {
                         ListItem::new(Line::from(vec![
                             Span::styled(format!("[{}] ", if host.openssh { "x" } else { " " }), Style::default().fg(Color::Green).bold()),
                             Span::styled("OpenSSH Server (Allow remote shell logins)", Style::default().fg(Color::White)),
+                        ])),
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("[{}] ", if host.enable_syncthing { "x" } else { " " }), Style::default().fg(Color::Green).bold()),
+                            Span::styled("Syncthing (optional file sync, configure devices after install)", Style::default().fg(Color::White)),
+                        ])),
+                        ListItem::new(Line::from(vec![
+                            Span::styled(format!("[{}] ", if host.enable_tty { "x" } else { " " }), Style::default().fg(Color::Green).bold()),
+                            Span::styled("TTY Upgrade (large console font + persistent tmux sessions)", Style::default().fg(Color::White)),
                         ])),
                     ];
                     render_cursor_list(frame, area, block, items, state.selected_index);

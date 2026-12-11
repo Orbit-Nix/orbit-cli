@@ -21,21 +21,35 @@ pub fn write_account_files(repo_dir: &Path, account: &Account) -> Result<()> {
 {{
   users.users.{name} = {{
     isNormalUser = true;
-    description = "{desc}";
+    description = "{name}";
+
+    uid = lib.mkDefault 1000;
+
     extraGroups = [
-      "wheel"
       "networkmanager"
+      "wheel"
       "video"
       "audio"
-      "input"
-      "docker"
+      "storage"
     ];
+
+    # A readable password so you can log in on the very first boot.
+    # Replace it before this machine goes anywhere near a network:
+    #   mkpasswd -m sha-512
+    # then swap the line above for:
+    #   hashedPassword = "<the hash it printed>";
     initialPassword = "nixos";
+
+    # Your public key, so you can log in without typing a password.
+    #   ssh-keygen -t ed25519
+    #   cat ~/.ssh/id_ed25519.pub
+    openssh.authorizedKeys.keys = [
+      # "ssh-ed25519 AAAA... you@laptop"
+    ];
   }};
 }}
 "#,
             name = account.name,
-            desc = account.description,
         ),
         AccountType::Restricted => format!(
             r#"{{ pkgs, lib, ... }}:
@@ -91,6 +105,66 @@ pub fn write_account_files(repo_dir: &Path, account: &Account) -> Result<()> {
     fs::write(&file_path, content)
         .with_context(|| format!("Failed to write {}", file_path.display()))?;
 
+    // Home Manager file for normal users (desktop hosts expect it).
+    if matches!(account.account_type, AccountType::User) {
+        let home_path = user_dir.join("home.nix");
+        if !home_path.exists() {
+            let home = r#"# Home Manager environment for the primary account.
+{
+  pkgs,
+  inputs,
+  osConfig,
+  lib,
+  ...
+}:
+
+{
+  home.file."Pictures/Wallpapers" = {
+    source = ../../modules/desktop/assets/Wallpapers;
+    recursive = true;
+  };
+
+  home.packages = with pkgs; [
+    whitesur-icon-theme
+  ];
+
+  xdg.configFile."gtk-3.0/settings.ini".force = lib.mkForce true;
+  xdg.configFile."gtk-4.0/settings.ini".force = lib.mkForce true;
+
+  gtk = {
+    enable = true;
+    iconTheme = {
+      name = "WhiteSur";
+      package = pkgs.whitesur-icon-theme;
+    };
+  };
+
+  qt = {
+    enable = true;
+    platformTheme.name = "qt6ct";
+    style.name = "";
+  };
+
+  imports = [
+    ../../modules/desktop/shells
+    ../../modules/desktop/app-configs.nix
+  ];
+
+  orbitos.desktop.shell = lib.mkDefault (osConfig.mySystem.desktop.shell or "end4-pC");
+
+  orbitos = {
+    enable = true;
+    profile = "orbitos";
+  };
+
+  home.stateVersion = "24.05";
+}
+"#;
+            fs::write(&home_path, home)
+                .with_context(|| format!("Failed to write {}", home_path.display()))?;
+        }
+    }
+
     Ok(())
 }
 
@@ -145,6 +219,8 @@ pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
             Some(DesktopShell::End4Pc) => "\"end4-pC\"",
             Some(DesktopShell::Midnight) => "\"midnight\"",
             Some(DesktopShell::Dms) => "\"dms\"",
+            Some(DesktopShell::IiVynx) => "\"ii-vynx\"",
+            Some(DesktopShell::Noctalia) => "\"noctalia\"",
             _ => "\"none\"",
         }
     } else {
@@ -175,6 +251,8 @@ pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
         imports.push("../../modules/desktop/gaming.nix".to_string());
     } else {
         imports.push("../../modules/roles/server.nix".to_string());
+        imports.push("../../modules/services".to_string());
+        imports.push("../../modules/services/docker.nix".to_string());
     }
 
     match host.remote_desktop {
@@ -187,6 +265,13 @@ pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
         RemoteDesktopRole::None => {}
     }
 
+    if host.enable_syncthing {
+        imports.push("../../modules/desktop/syncthing.nix".to_string());
+    }
+    if host.enable_tty {
+        imports.push("../../modules/system/tty.nix".to_string());
+    }
+
     // Format imports
     let imports_str = imports
         .iter()
@@ -197,11 +282,77 @@ pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
     let browsers_nix = format_nix_list(&host.browsers);
     let fm_nix = format_nix_list(&host.file_managers);
     let ides_nix = format_nix_list(&host.ides);
-    let terminals_nix = format_nix_list(&host.terminals);
-    let gaming_nix = format_nix_list(&host.gaming);
+    let ais_nix = format_nix_list(&host.ai_tools);
 
-    let ai_nix = if host.ai_enabled && !host.ai_tools.is_empty() {
-        format!("    ai = {};\n", format_nix_list(&host.ai_tools))
+    let (gaming_launchers, gaming_minecraft, gaming_emulators, gaming_tools, gamemode_on) =
+        split_gaming(&host.gaming);
+    let launchers_nix = format_nix_list(&gaming_launchers);
+    let minecraft_nix = format_nix_list(&gaming_minecraft);
+    let emulators_nix = format_nix_list(&gaming_emulators);
+    let tools_nix = format_nix_list(&gaming_tools);
+    let gaming_enabled = !host.gaming.is_empty();
+    let optimizations = host.gaming_optimizations || gamemode_on;
+    let controllers = host.gaming_controllers;
+
+    let desktop_block = if host.host_type != HostType::Server {
+        format!(
+            r#"
+  mySystem.desktop.shell = {shell};
+
+  mySystem.apps = {{
+    enable = true;
+
+    browsers = {browsers};
+
+    fileManagers = {fm};
+
+    ides = {ides};
+
+    ais = {ais};
+
+    messaging = {messaging};
+    media = {media};
+    sync = {sync};
+  }};
+
+  mySystem.gaming = {{
+    enable = {gaming_enable};
+
+    optimizations = {optimizations};
+    controllers = {controllers};
+
+    launchers = {launchers};
+
+    minecraft = {minecraft};
+
+    emulators = {emulators};
+
+    tools = {tools};
+  }};
+"#,
+            shell = shell_name,
+            browsers = browsers_nix,
+            fm = fm_nix,
+            ides = ides_nix,
+            ais = ais_nix,
+            messaging = if host.messaging { "true" } else { "false" },
+            media = if host.media { "true" } else { "false" },
+            sync = if host.sync { "true" } else { "false" },
+            gaming_enable = if gaming_enabled { "true" } else { "false" },
+            optimizations = if optimizations { "true" } else { "false" },
+            controllers = if controllers { "true" } else { "false" },
+            launchers = launchers_nix,
+            minecraft = minecraft_nix,
+            emulators = emulators_nix,
+            tools = tools_nix,
+        )
+    } else {
+        String::new()
+    };
+
+    let syncthing_block = if host.enable_syncthing {
+        let sync_user = host.assigned_users.first().cloned().unwrap_or_else(|| "user".to_string());
+        format!("\n  mySystem.syncthing = {{\n    enable = true;\n    user = \"{sync_user}\";\n    # Set devices/folders in modules/desktop/syncthing.nix.\n  }};\n")
     } else {
         String::new()
     };
@@ -219,42 +370,62 @@ pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
 
   networking.hostName = "{hostname}";
   system.stateVersion = "24.05";
-
-  mySystem.desktop.shell = {shell};
-
-  mySystem.apps = {{
-    enable = true;
-    browsers = {browsers};
-    fileManagers = {fm};
-    ides = {ides};
-    terminals = {terminals};
-{ai}  }};
-
-  mySystem.gaming = {{
-    enable = {gaming_enable};
-    steam = {has_steam};
-    games = {gaming_list};
-  }};
-}}
+{desktop_block}{syncthing_block}}}
 "#,
         hostname = host.hostname,
         archetype = host.host_type.short_name(),
         imports = imports_str,
-        shell = shell_name,
-        browsers = browsers_nix,
-        fm = fm_nix,
-        ides = ides_nix,
-        terminals = terminals_nix,
-        ai = ai_nix,
-        gaming_enable = if host.gaming.is_empty() { "false" } else { "true" },
-        has_steam = if host.gaming.contains(&"steam".to_string()) { "true" } else { "false" },
-        gaming_list = gaming_nix,
+        desktop_block = desktop_block,
+        syncthing_block = syncthing_block,
     );
 
     fs::write(&default_file, content)
         .with_context(|| format!("Failed to write {}", default_file.display()))?;
 
     Ok(())
+}
+
+fn split_gaming(items: &[String]) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool) {
+    let mut launchers = Vec::new();
+    let mut minecraft = Vec::new();
+    let mut emulators = Vec::new();
+    let mut tools = Vec::new();
+    let mut gamemode = false;
+
+    for item in items {
+        match item.as_str() {
+            "steam" | "heroic" | "lutris" | "bottles" | "itch" | "sober" | "roblox" => {
+                launchers.push(item.clone())
+            }
+            "minecraft" | "prism" | "prismlauncher" | "lunar" | "bedrock" | "modrinth"
+            | "atlauncher" | "gdlauncher" | "badlion" => minecraft.push(item.clone()),
+            "pcsx2" | "rpcs3" | "ryujinx" | "dolphin" | "retroarch" | "ppsspp" => {
+                emulators.push(item.clone())
+            }
+            "mangohud" | "dualsensectl" | "protonup-qt" | "protontricks" | "goverlay" => {
+                tools.push(item.clone())
+            }
+            "gamemode" => {
+                gamemode = true;
+            }
+            _ => {
+                launchers.push(item.clone());
+            }
+        }
+    }
+
+    // de-dup while preserving order
+    fn dedup(v: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in v {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    (dedup(launchers), dedup(minecraft), dedup(emulators), dedup(tools), gamemode)
 }
 
 fn format_nix_list(items: &[String]) -> String {
@@ -268,4 +439,134 @@ fn format_nix_list(items: &[String]) -> String {
             .join(" ");
         format!("[ {} ]", inside)
     }
+}
+
+/// Keep flake.nix and the CI build matrix in step with the generated hosts.
+/// Best-effort and idempotent: missing files are skipped, existing entries
+/// are replaced, missing hosts are appended.
+pub fn sync_flake_and_workflow(
+    repo_dir: &Path,
+    accounts: &[Account],
+    hosts: &[HostConfig],
+) -> Result<()> {
+    sync_flake_username(repo_dir, accounts)?;
+    for host in hosts {
+        sync_flake_host(repo_dir, host)?;
+    }
+    sync_workflow_hosts(repo_dir, hosts)?;
+    Ok(())
+}
+
+fn sync_flake_username(repo_dir: &Path, accounts: &[Account]) -> Result<()> {
+    let primary = accounts
+        .iter()
+        .find(|a| matches!(a.account_type, AccountType::User))
+        .map(|a| a.name.clone());
+    let Some(primary) = primary else { return Ok(()) };
+
+    let flake_path = repo_dir.join("flake.nix");
+    let Ok(content) = fs::read_to_string(&flake_path) else {
+        return Ok(());
+    };
+    let marker = "username = \"";
+    let Some(start) = content.find(marker) else {
+        return Ok(());
+    };
+    let rest = &content[start + marker.len()..];
+    let Some(end_off) = rest.find('"') else {
+        return Ok(());
+    };
+    if &rest[..end_off] == primary {
+        return Ok(());
+    }
+    let mut updated = String::with_capacity(content.len());
+    updated.push_str(&content[..start + marker.len()]);
+    updated.push_str(&primary);
+    updated.push_str(&rest[end_off..]);
+    fs::write(&flake_path, updated)
+        .with_context(|| format!("Failed to write {}", flake_path.display()))
+}
+
+fn flake_host_line(host: &HostConfig) -> String {
+    match host.host_type {
+        HostType::Server => format!(
+            "        {} = mkHost serverModules ./hosts/{};",
+            host.hostname, host.hostname
+        ),
+        HostType::Portable => format!(
+            "        {} = mkHost (guiModules ++ serverModules) ./hosts/{};",
+            host.hostname, host.hostname
+        ),
+        _ => format!(
+            "        {} = mkHost guiModules ./hosts/{};",
+            host.hostname, host.hostname
+        ),
+    }
+}
+
+fn sync_flake_host(repo_dir: &Path, host: &HostConfig) -> Result<()> {
+    let flake_path = repo_dir.join("flake.nix");
+    let Ok(content) = fs::read_to_string(&flake_path) else {
+        return Ok(());
+    };
+    let new_line = flake_host_line(host);
+    let needle = format!("{} = mkHost", host.hostname);
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    for line in lines.iter_mut() {
+        if line.contains(&needle) {
+            *line = new_line.clone();
+            let mut out = lines.join("\n");
+            out.push('\n');
+            return fs::write(&flake_path, out)
+                .with_context(|| format!("Failed to write {}", flake_path.display()));
+        }
+    }
+    let Some(start) = lines.iter().position(|l| l.contains("nixosConfigurations")) else {
+        return Ok(());
+    };
+    let mut insert_at = None;
+    for (i, line) in lines.iter().enumerate().skip(start + 1) {
+        if line.trim() == "};" && i > start + 1 && lines[i - 1].trim().ends_with(';') {
+            insert_at = Some(i);
+            break;
+        }
+    }
+    let Some(at) = insert_at else { return Ok(()) };
+    lines.insert(at, new_line);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    fs::write(&flake_path, out).with_context(|| format!("Failed to write {}", flake_path.display()))
+}
+
+fn sync_workflow_hosts(repo_dir: &Path, hosts: &[HostConfig]) -> Result<()> {
+    let wf_path = repo_dir.join(".github/workflows/build.yml");
+    let Ok(content) = fs::read_to_string(&wf_path) else {
+        return Ok(());
+    };
+    let Some(line_idx) = content.lines().position(|l| l.contains("host: [")) else {
+        return Ok(());
+    };
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let line = lines[line_idx].clone();
+    let Some(open) = line.find('[') else { return Ok(()) };
+    let Some(close_off) = line[open..].find(']') else {
+        return Ok(());
+    };
+    let close = open + close_off;
+    let inner = &line[open + 1..close];
+    let mut names: Vec<String> = inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for host in hosts {
+        if !names.iter().any(|n| n == &host.hostname) {
+            names.push(host.hostname.clone());
+        }
+    }
+    let joined = names.join(", ");
+    lines[line_idx] = format!("{}[ {} ]{}", &line[..open], joined, &line[close + 1..]);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    fs::write(&wf_path, out).with_context(|| format!("Failed to write {}", wf_path.display()))
 }

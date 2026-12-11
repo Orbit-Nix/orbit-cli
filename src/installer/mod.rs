@@ -74,7 +74,7 @@ mod tests {
     use super::orbit_sim::OrbitSimulation;
     use super::state::{HostSubStep, InstallerState, Step};
     use super::types::{Account, AccountType, CpuType, DesktopShell, GpuType, HostConfig, HostType};
-    use super::generator::{write_account_files, write_host_files};
+    use super::generator::{sync_flake_and_workflow, write_account_files, write_host_files};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
@@ -215,8 +215,10 @@ mod tests {
         write_account_files(&tmp_dir, &anon_acc).expect("write_account_files anon failed");
 
         let user_file = tmp_dir.join("users/musa/default.nix");
+        let user_home = tmp_dir.join("users/musa/home.nix");
         let anon_file = tmp_dir.join("users/incognito/default.nix");
         assert!(user_file.exists());
+        assert!(user_home.exists());
         assert!(anon_file.exists());
 
         let user_nix = std::fs::read_to_string(&user_file).unwrap();
@@ -234,6 +236,9 @@ mod tests {
         host.des_and_wms = vec!["hyprland".to_string()];
         host.desktop_shell = Some(DesktopShell::End4Pc);
         host.assigned_users = vec!["musa".to_string()];
+        host.ai_tools = vec!["opencode".to_string()];
+        host.enable_syncthing = true;
+        host.enable_tty = true;
         host.gaming = vec!["steam".to_string(), "gamemode".to_string()];
 
         write_host_files(&tmp_dir, &host).expect("write_host_files failed");
@@ -246,7 +251,41 @@ mod tests {
         assert!(host_nix.contains("../../modules/hardware/amd-cpu.nix"));
         assert!(host_nix.contains("../../modules/hardware/nvidia-desktop.nix"));
         assert!(host_nix.contains("mySystem.desktop.shell = \"end4-pC\";"));
-        assert!(host_nix.contains("steam = true;"));
+        assert!(host_nix.contains("launchers = [ \"steam\" ];"));
+        assert!(host_nix.contains("optimizations = true;"));
+        assert!(host_nix.contains("ais = [ \"opencode\" ];"));
+        assert!(host_nix.contains("../../modules/desktop/syncthing.nix"));
+        assert!(host_nix.contains("../../modules/system/tty.nix"));
+        assert!(host_nix.contains("mySystem.syncthing"));
+        assert!(host_nix.contains("user = \"musa\";"));
+
+        // 3. Flake + workflow sync adds the host and sets the username
+        std::fs::write(
+            tmp_dir.join("flake.nix"),
+            "{\n  outputs = { ... }:\n    let\n      username = \"user\";\n    in\n    {\n      nixosConfigurations = {\n        laptop = mkHost guiModules ./hosts/laptop;\n      };\n    };\n}\n",
+        )
+        .expect("write flake fixture failed");
+        std::fs::create_dir_all(tmp_dir.join(".github/workflows")).expect("mkdir workflows failed");
+        std::fs::write(
+            tmp_dir.join(".github/workflows/build.yml"),
+            "host: [ laptop ]\n",
+        )
+        .expect("write workflow fixture failed");
+
+        let accs = vec![user_acc.clone()];
+        sync_flake_and_workflow(&tmp_dir, &accs, &[host.clone()]).expect("sync failed");
+
+        let flake = std::fs::read_to_string(tmp_dir.join("flake.nix")).unwrap();
+        assert!(flake.contains("username = \"musa\""));
+        assert!(flake.contains("workstation = mkHost guiModules ./hosts/workstation;"));
+
+        let wf = std::fs::read_to_string(tmp_dir.join(".github/workflows/build.yml")).unwrap();
+        assert!(wf.contains("workstation"));
+
+        // Idempotent: second sync does not duplicate the host line
+        sync_flake_and_workflow(&tmp_dir, &accs, &[host.clone()]).expect("sync2 failed");
+        let flake2 = std::fs::read_to_string(tmp_dir.join("flake.nix")).unwrap();
+        assert_eq!(flake2.matches("workstation = mkHost").count(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

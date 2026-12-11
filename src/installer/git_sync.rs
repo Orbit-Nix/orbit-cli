@@ -7,16 +7,27 @@ use anyhow::{bail, Context, Result};
 use crate::installer::types::{Account, AccountType, HostConfig, HostType};
 use crate::util::get_target_user;
 
-pub fn get_orbitos_dir() -> PathBuf {
-    let user_info = get_target_user();
-    user_info.home_dir.join("OrbitOS")
+pub fn choose_repo_dir(has_etc_flake: bool, is_root: bool, home_dir: &std::path::Path) -> PathBuf {
+    if has_etc_flake || is_root {
+        PathBuf::from("/etc/nixos")
+    } else {
+        home_dir.join("OrbitOS")
+    }
 }
 
-// Clone user's fork or template into ~/OrbitOS cleanly without leaking to stdout
+pub fn get_orbitos_dir() -> PathBuf {
+    let user_info = get_target_user();
+    let has_etc_flake = std::path::Path::new("/etc/nixos/flake.nix").exists();
+    let is_root = std::env::var("USER").map(|u| u == "root").unwrap_or(false);
+    choose_repo_dir(has_etc_flake, is_root, &user_info.home_dir)
+}
+
+// Clone user's fork or template into the repo dir (/etc/nixos when present
+// or root, else ~/OrbitOS) cleanly without leaking to stdout.
 pub fn clone_fork(fork_url: &str) -> Result<PathBuf> {
     let dest = get_orbitos_dir();
 
-    if dest.join(".git").exists() {
+    if dest.join(".git").exists() || dest.join("flake.nix").exists() {
         return Ok(dest);
     }
 

@@ -49,10 +49,10 @@ pub enum Commands {
         query: String,
     },
 
-    /// Switch, list, or inspect OrbitOS modular desktop shells (end4-pC, midnight, dms)
+    /// Switch, list, or inspect OrbitOS modular desktop shells (end4-pC, midnight, dms, ii-vynx, noctalia)
     #[command(name = "shell")]
     Shell {
-        /// Target shell name (end4-pC, midnight, dms, none) or action (list, status, restart, autostart)
+        /// Target shell name (end4-pC, midnight, dms, ii-vynx, noctalia, none) or action (list, status, restart, autostart)
         shell: Option<String>,
     },
 

@@ -2,7 +2,7 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::installer::generator::{write_account_files, write_host_files};
+use crate::installer::generator::{sync_flake_and_workflow, write_account_files, write_host_files};
 use crate::installer::git_sync::{clone_fork, commit_and_push_step, discard_and_bail, get_orbitos_dir};
 use crate::installer::state::{
     HostSubStep, InstallerState, Step, AVAILABLE_AI_TOOLS, AVAILABLE_APPS, AVAILABLE_DES_WMS,
@@ -383,7 +383,7 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                 }
 
                 HostSubStep::Shell => {
-                    let shells = [DesktopShell::End4Pc, DesktopShell::Midnight, DesktopShell::Dms, DesktopShell::None];
+                    let shells = [DesktopShell::End4Pc, DesktopShell::Midnight, DesktopShell::Dms, DesktopShell::IiVynx, DesktopShell::Noctalia, DesktopShell::None];
                     match key.code {
                         KeyCode::Up | KeyCode::Char('k') => {
                             state.selected_index = if state.selected_index > 0 { state.selected_index - 1 } else { shells.len() - 1 };
@@ -510,13 +510,15 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                             if state.selected_index > 0 { state.selected_index -= 1; }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if state.selected_index < 1 { state.selected_index += 1; }
+                            if state.selected_index < 3 { state.selected_index += 1; }
                         }
                         KeyCode::Char(' ') => {
                             if let Some(host) = state.hosts.get_mut(h_idx) {
                                 match state.selected_index {
                                     0 => host.tailscale = !host.tailscale,
                                     1 => host.openssh = !host.openssh,
+                                    2 => host.enable_syncthing = !host.enable_syncthing,
+                                    3 => host.enable_tty = !host.enable_tty,
                                     _ => {}
                                 }
                             }
@@ -553,6 +555,7 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                             let repo_dir = get_orbitos_dir();
                             if let Some(host) = state.hosts.get(h_idx) {
                                 let _ = write_host_files(&repo_dir, host);
+                                let _ = sync_flake_and_workflow(&repo_dir, &state.accounts, &state.hosts);
                                 let _ = commit_and_push_step(&format!("configure host {}", host.hostname));
                             }
                             state.next_host_substep(h_idx, &current_sub);

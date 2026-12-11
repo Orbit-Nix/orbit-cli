@@ -128,16 +128,31 @@ pub enum DesktopShell {
     End4Pc,
     Midnight,
     Dms,
+    IiVynx,
+    Noctalia,
     None,
 }
 
 impl DesktopShell {
     pub fn label(&self) -> &'static str {
         match self {
-            DesktopShell::End4Pc => "end4-pC (Material 3 Expressive, Agrs widgets, full dots)",
+            DesktopShell::End4Pc => "end4-pC (Material 3 Expressive, full dots)",
             DesktopShell::Midnight => "Midnight Shell (Caelestia fork, minimal aesthetic)",
             DesktopShell::Dms => "DMS (DankMaterialShell with plugin registry)",
+            DesktopShell::IiVynx => "ii-vynx (Illogical Impulse fork by vaguesyntax)",
+            DesktopShell::Noctalia => "Noctalia Shell",
             DesktopShell::None => "None (Bare Hyprland, no default shell)",
+        }
+    }
+
+    pub fn nix_value(&self) -> &'static str {
+        match self {
+            DesktopShell::End4Pc => "end4-pC",
+            DesktopShell::Midnight => "midnight",
+            DesktopShell::Dms => "dms",
+            DesktopShell::IiVynx => "ii-vynx",
+            DesktopShell::Noctalia => "noctalia",
+            DesktopShell::None => "none",
         }
     }
 }
@@ -205,11 +220,18 @@ pub struct HostConfig {
     pub terminals: Vec<String>,
     pub ai_enabled: bool,
     pub ai_tools: Vec<String>,
+    pub messaging: bool,
+    pub media: bool,
+    pub sync: bool,
     pub gaming: Vec<String>,
+    pub gaming_optimizations: bool,
+    pub gaming_controllers: bool,
     pub remote_desktop: RemoteDesktopRole,
     pub tailscale: bool,
     pub openssh: bool,
     pub server_stacks: Vec<String>, // "infra", "cloud", "media", "dev"
+    pub enable_syncthing: bool,
+    pub enable_tty: bool,
     pub auto_upgrade: bool,
     pub restic_backup: bool,
 }
@@ -247,11 +269,18 @@ impl HostConfig {
             terminals: vec!["kitty".to_string()],
             ai_enabled: false, // OFF by default
             ai_tools: Vec::new(),
+            messaging: host_type != HostType::Server,
+            media: host_type != HostType::Server,
+            sync: host_type != HostType::Server,
             gaming: if host_type == HostType::Server { Vec::new() } else { vec!["steam".to_string(), "gamemode".to_string()] },
+            gaming_optimizations: host_type != HostType::Server,
+            gaming_controllers: host_type != HostType::Server,
             remote_desktop: remote,
             tailscale: true,
             openssh: true,
             server_stacks: if host_type == HostType::Server { vec!["infra".to_string(), "cloud".to_string()] } else { Vec::new() },
+            enable_syncthing: false,
+            enable_tty: false,
             auto_upgrade: true,
             restic_backup: false,
         }
