@@ -36,6 +36,8 @@ pub fn render(frame: &mut Frame, state: &InstallerState) {
 
     if state.current_step == Step::BailOutConfirm {
         render_bail_out_modal(frame, size, state);
+    } else if let Some(job) = &state.clone_job {
+        render_clone_modal(frame, size, state, job);
     } else if let Some((title, msg)) = &state.modal_message {
         render_info_modal(frame, size, title, msg);
     }
@@ -1014,6 +1016,37 @@ fn render_bail_out_modal(frame: &mut Frame, size: Rect, state: &InstallerState) 
     ];
 
     let p = Paragraph::new(text).block(block).alignment(Alignment::Center);
+    frame.render_widget(p, popup_area);
+}
+
+fn render_clone_modal(
+    frame: &mut Frame,
+    size: Rect,
+    state: &InstallerState,
+    job: &crate::installer::git_sync::CloneJob,
+) {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let popup_area = centered_rect(65, 35, size);
+    frame.render_widget(Clear, popup_area);
+
+    let block = Block::default()
+        .title(" Cloning Repository ")
+        .title_style(Style::default().fg(Color::Cyan).bold())
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    let spin = SPINNER[(state.animation_frame / 2) % SPINNER.len()];
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(job.url.clone(), Style::default().fg(Color::White).bold())),
+        Line::from(""),
+        Line::from(Span::styled(format!("{} {}", spin, job.progress), Style::default().fg(Color::Yellow))),
+        Line::from(""),
+        Line::from(Span::styled("Press [Esc] to cancel", Style::default().fg(Color::DarkGray))),
+    ];
+
+    let p = Paragraph::new(lines).block(block).alignment(Alignment::Center).wrap(Wrap { trim: true });
     frame.render_widget(p, popup_area);
 }
 

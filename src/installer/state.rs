@@ -129,6 +129,8 @@ pub struct InstallerState {
     pub orbit_sim: OrbitSimulation,
     pub modal_message: Option<(String, String)>,
     pub bundle_ssh_secrets: bool,
+    pub clone_job: Option<crate::installer::git_sync::CloneJob>,
+    pub clone_hint: String,
 }
 
 impl InstallerState {
@@ -162,6 +164,32 @@ impl InstallerState {
             orbit_sim: OrbitSimulation::new(),
             modal_message: None,
             bundle_ssh_secrets: false,
+            clone_job: None,
+            clone_hint: String::new(),
+        }
+    }
+
+    /// Drain progress from a running clone; finish the step when it ends.
+    pub fn poll_clone(&mut self) {
+        use crate::installer::git_sync::CloneEvent;
+        let mut done = None;
+        if let Some(job) = self.clone_job.as_mut() {
+            while let Ok(ev) = job.rx.try_recv() {
+                match ev {
+                    CloneEvent::Progress(line) => job.progress = line,
+                    CloneEvent::Done(r) => done = Some(r),
+                }
+            }
+        }
+        if let Some(result) = done {
+            self.clone_job = None;
+            match result {
+                Ok(_) => self.set_step(Step::AccountsMenu),
+                Err(e) => {
+                    self.modal_message =
+                        Some(("Clone Failed".to_string(), format!("{}\n\n{}", e, self.clone_hint)));
+                }
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::installer::generator::{sync_flake_and_workflow, write_account_files, write_host_files};
-use crate::installer::git_sync::{clone_fork, commit_and_push_step, discard_and_bail, get_orbitos_dir};
+use crate::installer::git_sync::{start_clone, CloneStart, commit_and_push_step, discard_and_bail, get_orbitos_dir};
 use crate::installer::state::{
     HostSubStep, InstallerState, Step, AVAILABLE_AI_TOOLS, AVAILABLE_APPS, AVAILABLE_DES_WMS,
     AVAILABLE_GAMING,
@@ -13,7 +13,31 @@ use crate::installer::types::{
     RemoteDesktopRole, TerminalShell,
 };
 
+fn begin_clone(state: &mut InstallerState, url: &str, hint: &str) {
+    match start_clone(url) {
+        Ok(CloneStart::Ready(_)) => state.set_step(Step::AccountsMenu),
+        Ok(CloneStart::Started(job)) => {
+            state.clone_hint = hint.to_string();
+            state.clone_job = Some(job);
+        }
+        Err(e) => {
+            state.modal_message = Some(("Clone Failed".to_string(), format!("{}\n\n{}", e, hint)));
+        }
+    }
+}
+
 pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
+    // A clone is running: only Esc / Ctrl+C (cancel) do anything.
+    if let Some(job) = &state.clone_job {
+        let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc || ctrl_c {
+            job.cancel();
+            state.clone_job = None;
+            state.modal_message = Some(("Clone Cancelled".to_string(), "The partial checkout was removed.".to_string()));
+        }
+        return;
+    }
+
     // 0. If a modal is currently displayed, dismiss it
     if state.modal_message.is_some() {
         if key.code == KeyCode::Enter || key.code == KeyCode::Esc || key.code == KeyCode::Char(' ') {
@@ -30,17 +54,7 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                     let fork = state.text_input.trim().to_string();
                     if !fork.is_empty() {
                         state.github_fork = fork.clone();
-                        match clone_fork(&fork) {
-                            Ok(_) => {
-                                state.set_step(Step::AccountsMenu);
-                            }
-                            Err(e) => {
-                                state.modal_message = Some((
-                                    "Clone Failed".to_string(),
-                                    format!("{}\n\nCheck the repository URL and fork permissions.", e),
-                                ));
-                            }
-                        }
+                        begin_clone(state, &fork, "Check the repository URL and fork permissions.");
                     }
                 }
                 KeyCode::Esc => {
@@ -200,15 +214,7 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                         }
                         1 => {
                             state.github_fork = "Orbit-Nix/OrbitOS".to_string();
-                            match clone_fork("https://github.com/Orbit-Nix/OrbitOS.git") {
-                                Ok(_) => state.set_step(Step::AccountsMenu),
-                                Err(e) => {
-                                    state.modal_message = Some((
-                                        "Clone Failed".to_string(),
-                                        format!("{}\n\nCheck your network connection.", e),
-                                    ));
-                                }
-                            }
+                            begin_clone(state, "https://github.com/Orbit-Nix/OrbitOS.git", "Check your network connection.");
                         }
                         _ => {}
                     }

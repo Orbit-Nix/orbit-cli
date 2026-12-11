@@ -63,7 +63,11 @@ fn run_app_loop(
                 events::handle_key_event(state, key);
             }
         }
+        state.poll_clone();
         state.tick_animation();
+    }
+    if let Some(job) = state.clone_job.take() {
+        job.cancel();
     }
     Ok(())
 }

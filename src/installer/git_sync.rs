@@ -1,8 +1,11 @@
 // OrbitOS — Git Sync, Fork Management, and Step Persistence Engine
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use anyhow::{bail, Context, Result};
 use crate::installer::types::{Account, AccountType, HostConfig, HostType};
 use crate::util::get_target_user;
@@ -22,20 +25,8 @@ pub fn get_orbitos_dir() -> PathBuf {
     choose_repo_dir(has_etc_flake, is_root, &user_info.home_dir)
 }
 
-// Clone user's fork or template into the repo dir (/etc/nixos when present
-// or root, else ~/OrbitOS) cleanly without leaking to stdout.
-pub fn clone_fork(fork_url: &str) -> Result<PathBuf> {
-    let dest = get_orbitos_dir();
-
-    if dest.join(".git").exists() || dest.join("flake.nix").exists() {
-        return Ok(dest);
-    }
-
-    if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let normalized_url = if fork_url.starts_with("http://")
+pub fn normalize_fork_url(fork_url: &str) -> String {
+    if fork_url.starts_with("http://")
         || fork_url.starts_with("https://")
         || fork_url.starts_with("git@")
     {
@@ -47,23 +38,179 @@ pub fn clone_fork(fork_url: &str) -> Result<PathBuf> {
         } else {
             format!("https://github.com/{}/OrbitOS.git", trimmed)
         }
-    };
+    }
+}
 
-    let output = Command::new("git")
-        .arg("clone")
-        .arg(&normalized_url)
-        .arg(&dest)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("could not run git clone for {}", normalized_url))?;
+/// What is already at the repo dir before cloning.
+#[derive(Debug, PartialEq)]
+pub enum ExistingRepo {
+    /// Nothing usable there; safe to clone into.
+    Absent,
+    /// A working checkout (or a plain flake dir without git); reuse it.
+    Usable,
+    /// A `.git` whose HEAD does not resolve, e.g. an interrupted clone.
+    Broken,
+}
 
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
-        bail!("git clone failed: {}", err_msg.trim());
+pub fn inspect_existing_repo(dest: &Path) -> ExistingRepo {
+    if dest.join(".git").exists() {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dest)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok && dest.join("flake.nix").exists() {
+            ExistingRepo::Usable
+        } else {
+            ExistingRepo::Broken
+        }
+    } else if dest.join("flake.nix").exists() {
+        ExistingRepo::Usable
+    } else {
+        ExistingRepo::Absent
+    }
+}
+
+pub enum CloneEvent {
+    Progress(String),
+    Done(std::result::Result<PathBuf, String>),
+}
+
+/// A clone running on a background thread so the TUI keeps drawing.
+pub struct CloneJob {
+    pub rx: Receiver<CloneEvent>,
+    pub progress: String,
+    pub url: String,
+    child: Arc<Mutex<Option<Child>>>,
+    dest: PathBuf,
+    remove_on_fail: bool,
+}
+
+impl CloneJob {
+    /// Kill git and drop the partial checkout so the next run starts clean.
+    pub fn cancel(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if self.remove_on_fail {
+            let _ = fs::remove_dir_all(&self.dest);
+        }
+    }
+}
+
+pub enum CloneStart {
+    /// Repo already present and usable, no clone needed.
+    Ready(PathBuf),
+    Started(CloneJob),
+}
+
+// Clone the user's fork or template into the repo dir (/etc/nixos when present
+// or root, else ~/OrbitOS) on a background thread. Git never gets a terminal:
+// credential and SSH prompts fail fast instead of hanging behind the TUI.
+pub fn start_clone(fork_url: &str) -> Result<CloneStart> {
+    let dest = get_orbitos_dir();
+
+    match inspect_existing_repo(&dest) {
+        ExistingRepo::Usable => return Ok(CloneStart::Ready(dest)),
+        ExistingRepo::Broken => bail!(
+            "{} contains an incomplete or broken git checkout (likely an interrupted clone).\n\
+             Remove it and try again.",
+            dest.display()
+        ),
+        ExistingRepo::Absent => {}
     }
 
-    Ok(dest)
+    let remove_on_fail = match fs::read_dir(&dest) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => true,
+    };
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let url = normalize_fork_url(fork_url);
+    let mut cmd = Command::new("git");
+    cmd.args(["clone", "--progress"])
+        .arg(&url)
+        .arg(&dest)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("could not run git clone for {}", url))?;
+    let stderr = child.stderr.take();
+    let child = Arc::new(Mutex::new(Some(child)));
+
+    let (tx, rx) = mpsc::channel();
+    let thread_child = Arc::clone(&child);
+    let thread_dest = dest.clone();
+    std::thread::spawn(move || {
+        let mut tail: Vec<String> = Vec::new();
+        if let Some(mut err) = stderr {
+            let mut buf = [0u8; 4096];
+            let mut line = Vec::new();
+            loop {
+                let n = match err.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                // git rewrites progress lines with \r, so split on both.
+                for &b in &buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        let text = String::from_utf8_lossy(&line).trim().to_string();
+                        line.clear();
+                        if !text.is_empty() {
+                            let _ = tx.send(CloneEvent::Progress(text.clone()));
+                            if b == b'\n' {
+                                tail.push(text);
+                                if tail.len() > 8 {
+                                    tail.remove(0);
+                                }
+                            }
+                        }
+                    } else {
+                        line.push(b);
+                    }
+                }
+            }
+        }
+        let status = thread_child
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|c| c.wait()));
+        let result = match status {
+            Some(Ok(s)) if s.success() => Ok(thread_dest),
+            _ => {
+                if remove_on_fail {
+                    let _ = fs::remove_dir_all(&thread_dest);
+                }
+                Err(format!("git clone failed: {}", tail.join("\n")))
+            }
+        };
+        let _ = tx.send(CloneEvent::Done(result));
+    });
+
+    Ok(CloneStart::Started(CloneJob {
+        rx,
+        progress: "Starting clone...".to_string(),
+        url,
+        child,
+        dest,
+        remove_on_fail,
+    }))
 }
 
 // Commit and push current progress cleanly
@@ -195,5 +342,42 @@ pub fn scan_existing_repo() -> Option<(Vec<Account>, Vec<HostConfig>)> {
         Some((accounts, hosts))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        assert!(Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+    }
+
+    #[test]
+    fn inspect_existing_repo_states() {
+        let base = std::env::temp_dir().join(format!("orbit-inspect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        assert_eq!(inspect_existing_repo(&base), ExistingRepo::Absent);
+
+        // Interrupted clone: .git present, HEAD unresolvable.
+        git(&base, &["init", "-q"]);
+        assert_eq!(inspect_existing_repo(&base), ExistingRepo::Broken);
+
+        fs::write(base.join("flake.nix"), "{}").unwrap();
+        git(&base, &["add", "flake.nix"]);
+        git(&base, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        assert_eq!(inspect_existing_repo(&base), ExistingRepo::Usable);
+
+        fs::remove_dir_all(base.join(".git")).unwrap();
+        assert_eq!(inspect_existing_repo(&base), ExistingRepo::Usable);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalize_fork_url_forms() {
+        assert_eq!(normalize_fork_url("musa"), "https://github.com/musa/OrbitOS.git");
+        assert_eq!(normalize_fork_url("/a/b/"), "https://github.com/a/b.git");
+        assert_eq!(normalize_fork_url("git@github.com:a/b.git"), "git@github.com:a/b.git");
     }
 }
