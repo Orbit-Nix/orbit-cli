@@ -1,14 +1,17 @@
-// OrbitOS — Interactive yay-style imperative package runner and GUI launcher
+// OrbitOS — Interactive package runner and launcher
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
 use serde::Deserialize;
 
+use crate::appimages;
 use crate::flakes;
-use crate::util::{print_err, print_info, print_step, print_warn, run_interactive};
+use crate::util::{print_err, run_interactive, with_loading};
 
 //=========================================#
 //            PACKAGE SEARCH TYPES         #
@@ -29,17 +32,19 @@ struct SearchResult {
     package_programs: Option<Vec<String>>,
 }
 
-// Helper to check if a package or binary is already in PATH
+fn has_cmd(name: &str) -> bool {
+    Command::new("which").arg(name).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
 fn is_installed(pkg_name: &str, main_prog: Option<&str>) -> bool {
     if let Some(prog) = main_prog {
-        if Command::new("which").arg(prog).output().map(|o| o.status.success()).unwrap_or(false) {
+        if has_cmd(prog) {
             return true;
         }
     }
-    Command::new("which").arg(pkg_name).output().map(|o| o.status.success()).unwrap_or(false)
+    has_cmd(pkg_name)
 }
 
-// Query package candidates via nh search or nix search fallback
 fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
     // 1. Try nh search packages <query> --json --limit 20
     let nh_out = Command::new("nh")
@@ -56,7 +61,6 @@ fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
             if let Ok(parsed) = serde_json::from_slice::<SearchResponse>(&out.stdout) {
                 if let Some(mut results) = parsed.results {
                     if !results.is_empty() {
-                        // Prioritize exact matches to the top
                         results.sort_by(|a, b| {
                             let a_name = a.package_attr_name.as_deref().unwrap_or("");
                             let b_name = b.package_attr_name.as_deref().unwrap_or("");
@@ -73,15 +77,12 @@ fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
 
     // 2. Fallback to nix search nixpkgs <query> --json
     let nix_out = Command::new("nix")
-        .arg("search")
-        .arg("nixpkgs")
-        .arg(query)
-        .arg("--json")
+        .args(["--quiet", "search", "nixpkgs", query, "--json"])
         .output()
-        .context("Failed to search packages using nix")?;
+        .context("could not run nix search")?;
 
     if !nix_out.status.success() {
-        bail!("Failed to query package repositories.");
+        bail!("package search failed");
     }
 
     let val: serde_json::Value = serde_json::from_slice(&nix_out.stdout)?;
@@ -108,7 +109,6 @@ fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
     Ok(results)
 }
 
-// Parse selection inputs such as "1", "1 2 3", "1-3, 5"
 fn parse_selection(input: &str, max_len: usize) -> Vec<usize> {
     let mut selected_indices = HashSet::new();
     let cleaned = input.replace(',', " ");
@@ -137,23 +137,200 @@ fn parse_selection(input: &str, max_len: usize) -> Vec<usize> {
 }
 
 //=========================================#
-//            RUN HANDLER                  #
+//            ENTRY / SOURCE MODEL         #
 //=========================================#
 
-/// One selectable entry: a nixpkgs attribute or a flake ref.
-enum Candidate {
-    Nixpkgs(SearchResult),
-    Flake(flakes::FlakeHit),
+#[derive(Debug, Clone)]
+enum Source {
+    Nixpkg {
+        attr: String,
+        version: Option<String>,
+        main_prog: String,
+        installed: bool,
+        description: Option<String>,
+    },
+    Flake {
+        flake_ref: String,
+        name: String,
+        description: Option<String>,
+        stars: u64,
+        owned: bool,
+        alias: bool,
+    },
+    AppImage {
+        name: String,
+        description: Option<String>,
+        repo: Option<String>,
+        link: Option<String>,
+    },
 }
 
-/// What the user ended up choosing, ready to hand to nix.
-enum Choice {
-    Nixpkgs { attr: String, main_prog: String },
-    Flake { flake_ref: String, main_prog: String },
+impl Source {
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Source::Nixpkg { .. } => "nixpkgs",
+            Source::Flake { .. } => "flake",
+            Source::AppImage { .. } => "appimage",
+        }
+    }
+
+    fn priority(&self) -> u8 {
+        match self {
+            Source::Nixpkg { .. } => 0,
+            Source::Flake { .. } => 1,
+            Source::AppImage { .. } => 2,
+        }
+    }
+
+    fn is_installed(&self) -> bool {
+        match self {
+            Source::Nixpkg { installed, .. } => *installed,
+            Source::Flake { .. } => false,
+            Source::AppImage { name, .. } => appimages::cached_path(name).is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    display: String,
+    description: Option<String>,
+    sources: Vec<Source>,
+}
+
+/// Error from fetching or building a source. The next source is tried on this error only.
+#[derive(Debug)]
+struct SourceFailed(String);
+
+impl fmt::Display for SourceFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SourceFailed {}
+
+fn norm_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+fn entry_has_installed(e: &Entry) -> bool {
+    e.sources.iter().any(|s| s.is_installed())
+}
+
+fn merge_source(entries: &mut Vec<Entry>, index: &mut HashMap<String, usize>, key: String, display: String, desc: Option<String>, source: Source) {
+    if let Some(&i) = index.get(&key) {
+        let e = &mut entries[i];
+        if e.description.is_none() {
+            e.description = desc;
+        }
+        // One nixpkgs source per app: the best-ranked attr wins.
+        let both_nixpkgs = matches!(source, Source::Nixpkg { .. })
+            && e.sources.iter().any(|s| matches!(s, Source::Nixpkg { .. }));
+        let dominated = both_nixpkgs || e.sources.iter().any(|s| same_source(s, &source));
+        if !dominated {
+            e.sources.push(source);
+            e.sources.sort_by_key(|s| s.priority());
+        }
+    } else {
+        let i = entries.len();
+        index.insert(key, i);
+        entries.push(Entry { display, description: desc, sources: vec![source] });
+    }
+}
+
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (Source::Nixpkg { attr: a1, .. }, Source::Nixpkg { attr: b1, .. }) => a1 == b1,
+        (Source::Flake { flake_ref: a1, .. }, Source::Flake { flake_ref: b1, .. }) => a1.eq_ignore_ascii_case(b1),
+        (Source::AppImage { name: a1, repo: ra, .. }, Source::AppImage { name: b1, repo: rb, .. }) => {
+            a1.eq_ignore_ascii_case(b1) || (ra.is_some() && ra == rb)
+        }
+        _ => false,
+    }
+}
+
+fn flake_display_name(hit: &flakes::FlakeHit) -> String {
+    // use repo basename for grouping, keep full name for display
+    hit.name.split('/').last().unwrap_or(&hit.name).to_string()
+}
+
+fn collect_entries(query: &str, include_appimages: bool) -> Vec<Entry> {
+    let (q1, q2) = (query.to_string(), query.to_string());
+
+    let gh = std::thread::spawn(move || flakes::find(&q1));
+    let app = include_appimages.then(|| std::thread::spawn(move || appimages::find(&q2)));
+    let nix_results = query_packages(query).unwrap_or_default();
+    let flake_results = gh.join().unwrap_or_default();
+    let app_results = app.and_then(|h| h.join().ok()).unwrap_or_default();
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+
+    // 1. aliases / owned flakes first
+    let (top_flakes, rest_flakes): (Vec<_>, Vec<_>) = flake_results.into_iter().partition(|h| h.alias || h.owned);
+    for hit in top_flakes {
+        let display = flake_display_name(&hit);
+        let key = norm_key(&display);
+        let desc = hit.description.clone();
+        merge_source(&mut entries, &mut index, key, display, desc, Source::Flake {
+            flake_ref: hit.flake_ref,
+            name: hit.name,
+            description: hit.description,
+            stars: hit.stars,
+            owned: hit.owned,
+            alias: hit.alias,
+        });
+    }
+
+    // 2. nixpkgs
+    for pkg in nix_results {
+        let attr = pkg.package_attr_name.clone().unwrap_or_else(|| "unknown".to_string());
+        let pname = pkg.package_pname.clone().unwrap_or_else(|| attr.clone());
+        let key = norm_key(&pname);
+        let main_prog = pkg.package_mainProgram.clone().unwrap_or_else(|| attr.clone());
+        let installed = is_installed(&attr, pkg.package_mainProgram.as_deref());
+        merge_source(&mut entries, &mut index, key, pname.clone(), pkg.package_description.clone(), Source::Nixpkg {
+            attr,
+            version: pkg.package_pversion,
+            main_prog,
+            installed,
+            description: pkg.package_description,
+        });
+    }
+
+    // 3. remaining flakes
+    for hit in rest_flakes {
+        let display = flake_display_name(&hit);
+        let key = norm_key(&display);
+        let desc = hit.description.clone();
+        merge_source(&mut entries, &mut index, key, display, desc, Source::Flake {
+            flake_ref: hit.flake_ref,
+            name: hit.name,
+            description: hit.description,
+            stars: hit.stars,
+            owned: hit.owned,
+            alias: hit.alias,
+        });
+    }
+
+    // 4. appimages
+    for hit in app_results {
+        let key = norm_key(&hit.name);
+        let desc = hit.description.clone();
+        merge_source(&mut entries, &mut index, key, hit.name.clone(), desc, Source::AppImage {
+            name: hit.name,
+            description: hit.description,
+            repo: hit.repo,
+            link: hit.link,
+        });
+    }
+
+    entries
 }
 
 fn prompt_line(msg: &str) -> Option<String> {
-    print!("{}{} {} ", "[🗣? 🚀]".bold(), "⤷".bold(), msg.bold().cyan());
+    print!("{} ", msg.bold());
     let _ = io::stdout().flush();
     let mut input = String::new();
     if io::stdin().read_line(&mut input).is_err() || input.trim().is_empty() {
@@ -162,38 +339,69 @@ fn prompt_line(msg: &str) -> Option<String> {
     Some(input.trim().to_string())
 }
 
-/// For a flake without `#pkg`: use its default, or let the user pick a package.
-fn resolve_flake(flake_ref: &str) -> Result<Option<String>> {
-    if flake_ref.contains('#') {
-        return Ok(Some(flake_ref.to_string()));
-    }
-    print_step(&format!("Inspecting flake {}...", flake_ref.cyan()));
-    let (has_default, names) = flakes::flake_packages(flake_ref);
-    if has_default || names.is_empty() {
-        return Ok(Some(flake_ref.to_string()));
-    }
-    if names.len() == 1 {
-        return Ok(Some(format!("{}#{}", flake_ref, names[0])));
-    }
+fn print_entries(entries: &[Entry]) {
     println!();
-    for (i, n) in names.iter().enumerate().rev() {
-        println!("{:>3} {}", (i + 1).to_string().bold().green(), n.bold().white());
-    }
-    println!();
-    let Some(input) = prompt_line("Flake has several packages. Enter n° to use:") else {
-        print_info("No selection made. Aborted.");
-        return Ok(None);
-    };
-    match parse_selection(&input, names.len()).first() {
-        Some(&i) => Ok(Some(format!("{}#{}", flake_ref, names[i]))),
-        None => {
-            print_err("Invalid selection. Aborted.");
-            Ok(None)
+    for (i, e) in entries.iter().enumerate().rev() {
+        let num = format!("{:>3}", i + 1).bold().green();
+
+        let mut kinds: Vec<&str> = Vec::new();
+        let mut version = String::new();
+        let mut tag = String::new();
+        for s in &e.sources {
+            let kind = match s {
+                Source::Nixpkg { version: v, .. } => {
+                    if version.is_empty() {
+                        if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
+                            version = format!(" {}", format!("({})", v).yellow());
+                        }
+                    }
+                    "nixpkgs"
+                }
+                Source::Flake { owned, alias, .. } => {
+                    if *alias {
+                        tag = format!(" {}", "alias".magenta());
+                    } else if *owned && tag.is_empty() {
+                        tag = format!(" {}", "yours".blue());
+                    }
+                    "flake"
+                }
+                Source::AppImage { .. } => "appimage",
+            };
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+
+        let installed = if entry_has_installed(e) { format!("  {}", "installed".green()) } else { String::new() };
+        println!(
+            "{} {}{} {}{}{}",
+            num,
+            e.display.bold(),
+            version,
+            format!("<{}>", kinds.join(", ")).cyan(),
+            tag,
+            installed
+        );
+        if let Some(desc) = e.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            println!("      {}", desc.dimmed());
         }
     }
+    println!();
 }
 
-/// Best guess at the binary name of a flake ref: `#pkg`, else the repo name.
+//=========================================#
+//            BUILD / LAUNCH               #
+//=========================================#
+
+fn ordered_sources(e: &Entry) -> Vec<Source> {
+    let mut sources = e.sources.clone();
+    sources.sort_by_key(|s| {
+        let installed_boost: u8 = if s.is_installed() { 0 } else { 1 };
+        (installed_boost, s.priority())
+    });
+    sources
+}
+
 fn flake_prog_name(flake_ref: &str) -> String {
     if let Some((_, pkg)) = flake_ref.split_once('#') {
         return pkg.rsplit('.').next().unwrap_or(pkg).to_string();
@@ -206,150 +414,300 @@ fn flake_prog_name(flake_ref: &str) -> String {
         .to_string()
 }
 
-fn print_candidates(cands: &[Candidate]) {
-    println!();
-    // yay-style: best match (n° 1) sits at the bottom, right above the prompt.
-    for (i, c) in cands.iter().enumerate().rev() {
-        let num = (i + 1).to_string().bold().green();
-        match c {
-            Candidate::Nixpkgs(pkg) => {
-                let attr_name = pkg.package_attr_name.as_deref().unwrap_or("unknown");
-                let version = pkg.package_pversion.as_deref().unwrap_or("");
-                let installed = is_installed(attr_name, pkg.package_mainProgram.as_deref());
-                let badge = if installed { format!(" [{}]", "installed".bold().green()) } else { String::new() };
-                let ver = if version.is_empty() { String::new() } else { format!(" ({})", version.yellow()) };
-                println!("{:>3} {} <{}>{}{}", num, attr_name.bold().white(), "nixpkgs".cyan(), ver, badge);
-                if let Some(desc) = pkg.package_description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-                    println!("    {} {}", "⤷".cyan(), desc.dimmed());
-                }
-            }
-            Candidate::Flake(hit) => {
-                let src = if hit.alias { "alias".magenta() } else { "github".magenta() };
-                let stars = if hit.stars > 0 { format!(" ★{}", hit.stars).yellow().to_string() } else { String::new() };
-                let mine = if hit.owned { format!(" [{}]", "yours".bold().blue()) } else { String::new() };
-                println!("{:>3} {} <{}>{}{}", num, hit.name.bold().white(), src, stars, mine);
-                let desc = hit.description.clone().unwrap_or_else(|| hit.flake_ref.clone());
-                if !desc.trim().is_empty() {
-                    println!("    {} {}", "⤷".cyan(), desc.trim().dimmed());
-                }
-            }
-        }
-    }
-    println!();
+fn last_error_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines
+        .iter()
+        .find(|l| l.starts_with("error"))
+        .or(lines.last())
+        .map(|l| l.trim_start_matches("error:").trim().to_string())
+        .unwrap_or_else(|| "build failed".to_string())
 }
 
-fn launch(choices: &[Choice], is_gui: bool) -> Result<()> {
-    let names: Vec<&str> = choices
-        .iter()
-        .map(|c| match c {
-            Choice::Nixpkgs { attr, .. } => attr.as_str(),
-            Choice::Flake { flake_ref, .. } => flake_ref.as_str(),
-        })
-        .collect();
-    print_step(&format!("Preparing environment with package(s): {}...", names.join(", ").bold().green()));
-
-    let all_nixpkgs = choices.iter().all(|c| matches!(c, Choice::Nixpkgs { .. }));
-    let first_prog = match &choices[0] {
-        Choice::Nixpkgs { main_prog, .. } | Choice::Flake { main_prog, .. } => main_prog.clone(),
-    };
-
-    // Single flake in GUI mode: `nix run` honours the flake's own apps/mainProgram.
-    if is_gui && choices.len() == 1 {
-        if let Choice::Flake { flake_ref, .. } = &choices[0] {
-            print_step(&format!("Launching '{}'...", flake_ref.bold().green()));
-            return run_interactive(Command::new("nix").arg("run").arg(flake_ref));
-        }
-    }
-
-    let mut cmd = if all_nixpkgs {
-        // Keep the original channel-based path for plain nixpkgs selections.
-        let mut c = Command::new("nix-shell");
-        c.arg("-p");
-        for ch in choices {
-            if let Choice::Nixpkgs { attr, .. } = ch {
-                c.arg(attr);
+/// Build the given installables quietly, showing only a loading bar.
+fn build_targets(label: &str, targets: Vec<String>) -> Result<()> {
+    let result = with_loading(&format!("Installing {}", label), move || -> Result<(), String> {
+        for target in &targets {
+            let out = Command::new("nix")
+                .args(["--quiet", "build", "--no-link"])
+                .arg(target)
+                .output()
+                .map_err(|e| format!("could not run nix: {}", e))?;
+            if !out.status.success() {
+                return Err(last_error_line(&out.stderr));
             }
         }
-        if is_gui {
-            c.arg("--run").arg(&first_prog);
-        }
-        c
-    } else {
-        let mut c = Command::new("nix");
-        c.arg("shell");
-        for ch in choices {
-            match ch {
-                Choice::Nixpkgs { attr, .. } => c.arg(format!("nixpkgs#{}", attr)),
-                Choice::Flake { flake_ref, .. } => c.arg(flake_ref),
-            };
-        }
-        if is_gui {
-            c.arg("--command").arg(&first_prog);
-        }
-        c
-    };
+        Ok(())
+    });
+    result.map_err(|msg| anyhow::Error::new(SourceFailed(msg)))
+}
 
+fn resolve_flake(flake_ref: &str) -> Result<Option<String>> {
+    if flake_ref.contains('#') {
+        return Ok(Some(flake_ref.to_string()));
+    }
+    let fr = flake_ref.to_string();
+    let (has_default, names) = with_loading("Inspecting flake", move || flakes::flake_packages(&fr));
+    if has_default || names.is_empty() {
+        return Ok(Some(flake_ref.to_string()));
+    }
+    if names.len() == 1 {
+        return Ok(Some(format!("{}#{}", flake_ref, names[0])));
+    }
+    println!();
+    for (i, n) in names.iter().enumerate().rev() {
+        println!("{:>3} {}", (i + 1).to_string().bold().green(), n.bold().white());
+    }
+    println!();
+    let Some(input) = prompt_line("Select (e.g. 1):") else {
+        return Ok(None);
+    };
+    match parse_selection(&input, names.len()).first() {
+        Some(&i) => Ok(Some(format!("{}#{}", flake_ref, names[i]))),
+        None => {
+            print_err("invalid selection.");
+            Ok(None)
+        }
+    }
+}
+
+fn nix_quiet() -> Command {
+    let mut cmd = Command::new("nix");
+    cmd.arg("--quiet");
+    cmd
+}
+
+fn hint_shell() {
+    println!("{}", "Type 'exit' or press Ctrl+D to leave.".dimmed());
+}
+
+fn launch_nixpkg(target: &str, prog: &str, is_gui: bool) -> Result<()> {
+    let mut cmd = nix_quiet();
+    cmd.arg("shell").arg(target);
     if is_gui {
-        print_step(&format!("Launching GUI application '{}'...", first_prog.bold().green()));
+        cmd.arg("--command").arg(prog);
     } else {
-        print_step("Entering shell environment (type 'exit' or press Ctrl+D to return)...");
+        hint_shell();
     }
     run_interactive(&mut cmd)
 }
 
-// Interactive search, selection, and launch runner
-pub fn handle_run(query: &str, is_gui: bool) -> Result<()> {
+fn launch_flake(flake_ref: &str, is_gui: bool) -> Result<()> {
+    let mut cmd = nix_quiet();
+    if is_gui {
+        cmd.args(["run", flake_ref]);
+    } else {
+        hint_shell();
+        cmd.args(["shell", flake_ref]);
+    }
+    run_interactive(&mut cmd)
+}
+
+fn launch_mixed(targets: &[String], prog: Option<&str>, is_gui: bool) -> Result<()> {
+    let mut cmd = nix_quiet();
+    cmd.arg("shell").args(targets);
+    match (is_gui, prog) {
+        (true, Some(p)) => {
+            cmd.arg("--command").arg(p);
+        }
+        (true, None) => {}
+        (false, _) => hint_shell(),
+    }
+    run_interactive(&mut cmd)
+}
+
+/// Command that runs an AppImage file, using appimage-run (FUSE-less on NixOS).
+fn appimage_runner() -> Result<Command> {
+    if has_cmd("appimage-run") {
+        return Ok(Command::new("appimage-run"));
+    }
+    build_targets("appimage-run", vec!["nixpkgs#appimage-run".to_string()])?;
+    let mut cmd = nix_quiet();
+    cmd.args(["run", "nixpkgs#appimage-run", "--"]);
+    Ok(cmd)
+}
+
+fn run_appimage_file(path: &Path, is_gui: bool) -> Result<()> {
+    if !is_gui {
+        bail!("AppImages only run with 'orbit run'.");
+    }
+    let mut cmd = appimage_runner()?;
+    cmd.arg(path);
+    run_interactive(&mut cmd)
+}
+
+fn fetch_appimage(hit: &appimages::AppImageHit) -> Result<PathBuf> {
+    if let Some(path) = appimages::cached_path(&hit.name) {
+        return Ok(path);
+    }
+    let h = hit.clone();
+    let result = with_loading(&format!("Downloading {}", hit.name), move || appimages::fetch(&h));
+    result.map_err(|msg| anyhow::Error::new(SourceFailed(msg)))
+}
+
+/// Build (if needed) and launch one source.
+fn run_source(source: &Source, is_gui: bool) -> Result<()> {
+    match source {
+        Source::Nixpkg { attr, main_prog, .. } => {
+            let target = format!("nixpkgs#{}", attr);
+            build_targets(attr, vec![target.clone()])?;
+            launch_nixpkg(&target, main_prog, is_gui)
+        }
+        Source::Flake { flake_ref, .. } => {
+            let Some(resolved) = resolve_flake(flake_ref)? else {
+                return Ok(());
+            };
+            build_targets(&flake_prog_name(&resolved), vec![resolved.clone()])?;
+            launch_flake(&resolved, is_gui)
+        }
+        Source::AppImage { name, description, repo, link } => {
+            let hit = appimages::AppImageHit {
+                name: name.clone(),
+                description: description.clone(),
+                repo: repo.clone(),
+                link: link.clone(),
+            };
+            let path = fetch_appimage(&hit)?;
+            run_appimage_file(&path, is_gui)
+        }
+    }
+}
+
+fn try_launch_entry(entry: &Entry, is_gui: bool) -> Result<()> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for source in ordered_sources(entry) {
+        if !is_gui && matches!(source, Source::AppImage { .. }) {
+            continue;
+        }
+        match run_source(&source, is_gui) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.downcast_ref::<SourceFailed>().is_some() => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(match last_err {
+        Some(e) => anyhow!("could not install '{}': {}", entry.display, e),
+        None => anyhow!("no usable source for '{}' in this mode", entry.display),
+    })
+}
+
+fn try_launch_multi(entries: &[Entry], is_gui: bool) -> Result<()> {
+    let mut nix_targets: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut appimage_hits: Vec<appimages::AppImageHit> = Vec::new();
+    let mut gui_prog: Option<String> = None;
+
+    for e in entries {
+        let mut picked = false;
+        for source in ordered_sources(e) {
+            if !is_gui && matches!(source, Source::AppImage { .. }) {
+                continue;
+            }
+            match &source {
+                Source::Nixpkg { attr, main_prog, .. } => {
+                    gui_prog.get_or_insert_with(|| main_prog.clone());
+                    nix_targets.push(format!("nixpkgs#{}", attr));
+                    names.push(attr.clone());
+                }
+                Source::Flake { flake_ref, .. } => {
+                    let Some(resolved) = resolve_flake(flake_ref)? else {
+                        return Ok(());
+                    };
+                    gui_prog.get_or_insert_with(|| flake_prog_name(&resolved));
+                    names.push(flake_prog_name(&resolved));
+                    nix_targets.push(resolved);
+                }
+                Source::AppImage { name, description, repo, link } => {
+                    appimage_hits.push(appimages::AppImageHit {
+                        name: name.clone(),
+                        description: description.clone(),
+                        repo: repo.clone(),
+                        link: link.clone(),
+                    });
+                }
+            }
+            picked = true;
+            break;
+        }
+        if !picked {
+            bail!("no usable source for '{}' in this mode", e.display);
+        }
+    }
+
+    if !nix_targets.is_empty() {
+        build_targets(&names.join(", "), nix_targets.clone())?;
+        launch_mixed(&nix_targets, gui_prog.as_deref(), is_gui)?;
+    }
+    for hit in &appimage_hits {
+        let path = fetch_appimage(hit)?;
+        run_appimage_file(&path, is_gui)?;
+    }
+    Ok(())
+}
+
+//=========================================#
+//            RUN HANDLER                  #
+//=========================================#
+
+/// A local AppImage path given as the query (e.g. `./app.appimage`).
+fn is_appimage_path(query: &str) -> bool {
+    query.to_lowercase().ends_with(".appimage")
+}
+
+fn run_query(query: &str, is_gui: bool) -> Result<()> {
+    // 0. A downloaded AppImage on disk.
+    if is_appimage_path(query) {
+        if !is_gui {
+            bail!("AppImages only run with 'orbit run'.");
+        }
+        let path = Path::new(query)
+            .canonicalize()
+            .with_context(|| format!("no such file: {}", query))?;
+        return run_appimage_file(&path, is_gui);
+    }
+
     // 1. Explicit flake refs and exact aliases skip searching entirely.
     if let Some(flake_ref) = flakes::explicit_ref(query).or_else(|| flakes::exact_alias(query)) {
         let Some(flake_ref) = resolve_flake(&flake_ref)? else { return Ok(()) };
-        let main_prog = flake_prog_name(&flake_ref);
-        return launch(&[Choice::Flake { flake_ref, main_prog }], is_gui);
+        build_targets(&flake_prog_name(&flake_ref), vec![flake_ref.clone()])?;
+        return launch_flake(&flake_ref, is_gui);
     }
 
-    // 2. Search nixpkgs and GitHub flakes side by side.
-    print_step(&format!("Searching nixpkgs and GitHub flakes for '{}'...", query.cyan()));
+    // 2. Search nixpkgs, GitHub flakes, and AppImages side by side.
     let q = query.to_string();
-    let gh = std::thread::spawn(move || flakes::find(&q));
-    let nix_results = query_packages(query).unwrap_or_default();
-    let flake_results = gh.join().unwrap_or_default();
+    let entries = with_loading(&format!("Searching for '{}'", query), move || {
+        collect_entries(&q, is_gui)
+    });
 
-    let mut cands: Vec<Candidate> = Vec::new();
-    // Aliases and your own repos lead; then nixpkgs; then other GitHub flakes.
-    let (top, rest): (Vec<_>, Vec<_>) = flake_results.into_iter().partition(|h| h.alias || h.owned);
-    cands.extend(top.into_iter().map(Candidate::Flake));
-    cands.extend(nix_results.into_iter().map(Candidate::Nixpkgs));
-    cands.extend(rest.into_iter().map(Candidate::Flake));
-
-    if cands.is_empty() {
-        print_warn(&format!("No packages or flakes found matching '{}'.", query));
+    if entries.is_empty() {
+        print_err(&format!("no results for '{}'.", query));
         return Ok(());
     }
 
-    print_candidates(&cands);
-    let Some(input) = prompt_line("Enter n° of package(s) to run (e.g. 1 2 3, 1-3, or ^C to abort):") else {
-        print_info("No selection made. Aborted.");
+    print_entries(&entries);
+    let Some(input) = prompt_line("Select (e.g. 1 3 5-7):") else {
         return Ok(());
     };
-    let selected = parse_selection(&input, cands.len());
+    let selected = parse_selection(&input, entries.len());
     if selected.is_empty() {
-        print_err("Invalid selection. Aborted.");
+        print_err("nothing selected.");
         return Ok(());
     }
 
-    let mut choices = Vec::new();
-    for idx in selected {
-        match &cands[idx] {
-            Candidate::Nixpkgs(pkg) => {
-                let attr = pkg.package_attr_name.clone().unwrap_or_else(|| "unknown".to_string());
-                let main_prog = pkg.package_mainProgram.clone().unwrap_or_else(|| attr.clone());
-                choices.push(Choice::Nixpkgs { attr, main_prog });
-            }
-            Candidate::Flake(hit) => {
-                let Some(flake_ref) = resolve_flake(&hit.flake_ref)? else { return Ok(()) };
-                let main_prog = flake_prog_name(&flake_ref);
-                choices.push(Choice::Flake { flake_ref, main_prog });
-            }
+    let selected_entries: Vec<Entry> = selected.into_iter().map(|i| entries[i].clone()).collect();
+    if selected_entries.len() == 1 {
+        return try_launch_entry(&selected_entries[0], is_gui);
+    }
+    try_launch_multi(&selected_entries, is_gui)
+}
+
+pub fn handle_run(query: &str, is_gui: bool) -> Result<()> {
+    match run_query(query, is_gui) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            print_err(&format!("{:#}", e));
+            std::process::exit(1);
         }
     }
-    launch(&choices, is_gui)
 }

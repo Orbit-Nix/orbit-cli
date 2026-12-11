@@ -88,7 +88,7 @@ pub fn detect_flake_dir(explicit: Option<&Path>) -> Result<PathBuf> {
         if path.exists() {
             return Ok(path.to_path_buf());
         } else {
-            anyhow::bail!("Specified flake path does not exist: {}", path.display());
+            anyhow::bail!("flake path does not exist: {}", path.display());
         }
     }
 
@@ -125,7 +125,7 @@ pub fn detect_flake_dir(explicit: Option<&Path>) -> Result<PathBuf> {
         return Ok(nixos_dir.to_path_buf());
     }
 
-    anyhow::bail!("Could not automatically determine flake directory (checked /orbitos, /etc/nixos, and current directory). Specify via --flake <path>.")
+    anyhow::bail!("no flake found in /orbitos, /etc/nixos, or the current directory (use --flake <path>)")
 }
 
 // Clean up stale Home Manager .backup files that could block generation activation
@@ -164,7 +164,7 @@ pub fn run_interactive(cmd: &mut Command) -> Result<()> {
         .stderr(Stdio::inherit());
 
     let status = cmd.status().with_context(|| {
-        format!("Failed to execute command: {:?}", cmd)
+        format!("could not run {:?}", cmd)
     })?;
 
     if !status.success() {
@@ -181,46 +181,66 @@ pub fn run_interactive(cmd: &mut Command) -> Result<()> {
 //          ORBITOS STYLED OUTPUT          #
 //=========================================#
 
-// Progress / Building / Waiting banner: [🗣⏳ 🚀]⤷
 pub fn print_step(msg: &str) {
-    println!("{}{} {}", "[🗣⏳ 🚀]".bold(), "⤷".bold(), msg.bold());
+    println!("{}", msg);
 }
 
-// Refresh / Updating / Syncing banner: [🗣↻ 🚀]⤷
 pub fn print_sync(msg: &str) {
-    println!("{}{} {}", "[🗣↻ 🚀]".bold(), "⤷".bold(), msg.bold());
+    println!("{}", msg);
 }
 
-// Success banner: [🗣✓ 🚀]⤷
 pub fn print_success(msg: &str) {
-    println!("{}{} {}", "[🗣✓ 🚀]".bold(), "⤷".bold(), msg.bold());
+    println!("{} {}", "✓".green().bold(), msg);
 }
 
-// Info / Notice banner: [🗣⟲ 🚀]⤷
 pub fn print_info(msg: &str) {
-    println!("{}{} {}", "[🗣⟲ 🚀]".bold(), "⤷".bold(), msg);
+    println!("{}", msg.dimmed());
 }
 
-// General step banner alias
-pub fn print_banner(msg: &str) {
-    print_step(msg);
-}
-
-// Warning banner: [🗣! 🚀]⤷ warning:
 pub fn print_warn(msg: &str) {
-    eprintln!("{}{} {}", "[🗣! 🚀]".yellow().bold(), "⤷".yellow(), msg);
+    eprintln!("{} {}", "warning:".yellow().bold(), msg);
 }
 
-// Error banner: [🗣X 🚀]⤷ error:
 pub fn print_err(msg: &str) {
-    eprintln!("{}{} {}", "[🗣X 🚀]".red().bold(), "⤷".red(), msg);
+    eprintln!("{} {}", "error:".red().bold(), msg);
 }
 
-// Interactive confirmation prompt: [🗣? 🚀]⤷
+/// Run `work` on a thread while an animated loading bar shows `label`.
+/// The bar is cleared when the work finishes. Off a terminal, nothing is drawn.
+pub fn with_loading<T: Send + 'static>(label: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::io::{IsTerminal, Write};
+    use std::time::Duration;
+
+    let handle = std::thread::spawn(work);
+    if !std::io::stdout().is_terminal() {
+        return handle.join().expect("loading worker panicked");
+    }
+
+    const WIDTH: usize = 18;
+    const BLOCK: usize = 4;
+    let span = 2 * (WIDTH - BLOCK);
+    let mut frame = 0usize;
+    while !handle.is_finished() {
+        let t = frame % span;
+        let pos = if t < WIDTH - BLOCK { t } else { span - t };
+        let bar: String = (0..WIDTH)
+            .map(|i| if i >= pos && i < pos + BLOCK { '━' } else { '─' })
+            .collect();
+        print!("\r\x1b[2K{}  {}", label, bar.cyan());
+        let _ = std::io::stdout().flush();
+        frame += 1;
+        std::thread::sleep(Duration::from_millis(70));
+    }
+    print!("\r\x1b[2K");
+    let _ = std::io::stdout().flush();
+    handle.join().expect("loading worker panicked")
+}
+
+// Interactive confirmation prompt
 pub fn prompt_confirm(prompt: &str, default_yes: bool) -> bool {
     use std::io::{self, Write};
     let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
-    print!("{}{} {} {} ", "[🗣? 🚀]".bold(), "⤷".bold(), prompt.bold(), suffix);
+    print!("{} {} ", prompt.bold(), suffix);
     let _ = io::stdout().flush();
 
     let mut input = String::new();

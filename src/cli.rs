@@ -12,9 +12,7 @@ use crate::rebuild::{RebuildAction, RebuildOptions};
 #[command(
     name = "orbit",
     version,
-    about = "Unified system rebuilder, sync, package runner, and secret management tool for OrbitOS / NixOS",
-    long_about = "Orbit CLI: Fast, modular system management and rebuilder tool for NixOS.\n\
-                  Supports visual diffs, interactive package running (yay-style), flake updates, git synchronization, VM testing, modular desktop shells, and encrypted secrets."
+    about = "Rebuild, sync, run, and secrets for OrbitOS / NixOS",
 )]
 pub struct OrbitCli {
     #[command(subcommand)]
@@ -35,16 +33,16 @@ pub enum Commands {
     #[command(name = "rebuild")]
     Rebuild(RebuildArgs),
 
-    /// Search and drop into nix-shell with package(s) installed (yay-style selection)
-    #[command(name = "run")]
+    /// Search, install, and launch an app (nixpkgs, GitHub flake, or AppImage)
+    #[command(name = "run", visible_alias = "run-gui")]
     Run {
         /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL)
         query: String,
     },
 
-    /// Search, install, and immediately launch GUI application(s)
-    #[command(name = "run-gui")]
-    RunGui {
+    /// Open a shell with packages from search
+    #[command(name = "env")]
+    Env {
         /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL)
         query: String,
     },

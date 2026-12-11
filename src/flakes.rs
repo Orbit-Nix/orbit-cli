@@ -293,8 +293,7 @@ pub fn flake_packages(flake_ref: &str) -> (bool, Vec<String>) {
         .unwrap_or_else(|| "x86_64-linux".to_string());
 
     let Ok(out) = Command::new("nix")
-        .args(["flake", "show", "--json", "--quiet", flake_ref])
-        .stderr(std::process::Stdio::inherit())
+        .args(["--quiet", "flake", "show", "--json", flake_ref])
         .output()
     else {
         return (true, Vec::new());

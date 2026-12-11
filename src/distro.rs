@@ -25,7 +25,7 @@ pub fn ensure_nixos() -> Result<()> {
         return Ok(());
     }
 
-    bail!("Orbit is designed exclusively for NixOS / OrbitOS. Current system does not appear to be NixOS.")
+    bail!("orbit only runs on NixOS and OrbitOS")
 }
 
 #[cfg(test)]

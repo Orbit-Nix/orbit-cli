@@ -1,6 +1,7 @@
 // OrbitOS — Unified system rebuilder, sync, package runner, and secret management CLI
 
 mod flakes;
+mod appimages;
 mod animation;
 mod chats;
 mod cli;
@@ -24,7 +25,14 @@ use distro::ensure_nixos;
 use rebuild::{execute_rebuild, RebuildOptions};
 use util::print_err;
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    if let Err(e) = real_main() {
+        print_err(&format!("{:#}", e));
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> anyhow::Result<()> {
     // --- DISTRO COMPATIBILITY CHECK ---
     if let Err(e) = ensure_nixos() {
         print_err(&format!("{}", e));
@@ -125,10 +133,10 @@ fn main() -> anyhow::Result<()> {
             shell::handle_shell_command(shell)?;
         }
         Some(Commands::Run { query }) => {
-            run::handle_run(&query, false)?;
-        }
-        Some(Commands::RunGui { query }) => {
             run::handle_run(&query, true)?;
+        }
+        Some(Commands::Env { query }) => {
+            run::handle_run(&query, false)?;
         }
         Some(Commands::Update) => {
             update::update_flake(cli.flake.as_deref())?;

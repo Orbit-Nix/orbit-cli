@@ -29,8 +29,8 @@ pub fn play_animation(anim: AnimationType) -> anyhow::Result<()> {
     match status {
         Ok(_) => Ok(()),
         Err(e) => {
-            crate::util::print_err(&format!("Failed to start animation runtime (python3): {}", e));
-            anyhow::bail!("Animation failed to execute");
+            crate::util::print_err(&format!("could not start animation (python3 needed): {}", e));
+            anyhow::bail!("animation failed");
         }
     }
 }

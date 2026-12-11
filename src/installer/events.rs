@@ -37,7 +37,7 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                             Err(e) => {
                                 state.modal_message = Some((
                                     "Clone Failed".to_string(),
-                                    format!("{}\n\nPlease verify your repository URL or fork permissions.", e),
+                                    format!("{}\n\nCheck the repository URL and fork permissions.", e),
                                 ));
                             }
                         }
@@ -205,7 +205,7 @@ pub fn handle_key_event(state: &mut InstallerState, key: KeyEvent) {
                                 Err(e) => {
                                     state.modal_message = Some((
                                         "Clone Failed".to_string(),
-                                        format!("{}\n\nPlease check your network connection.", e),
+                                        format!("{}\n\nCheck your network connection.", e),
                                     ));
                                 }
                             }

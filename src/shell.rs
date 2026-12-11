@@ -52,7 +52,7 @@ pub fn normalize_shell_name(name: &str) -> Option<&'static str> {
 
 // Kill any related instances
 pub fn kill_running_shells() {
-    print_info("Stopping existing desktop shell processes...");
+    print_info("Stopping running shell");
     let targets = [
         "qs", "quickshell", ".quickshell-wra", "caelestia-shell", "dms", "dms-greeter", "dgop",
         "cava", "noctalia", "noctalia-shell",
@@ -107,7 +107,7 @@ pub fn spawn_shell(shell: &str) -> anyhow::Result<()> {
     let _ = fs::write(&state_file, shell);
 
     if shell == "none" {
-        print_warn("Shell set to 'none'. Desktop shell widgets disabled.");
+        print_warn("Shell set to none, desktop widgets off");
         return Ok(());
     }
 
@@ -141,7 +141,7 @@ pub fn spawn_shell(shell: &str) -> anyhow::Result<()> {
         }
     }
 
-    print_info(&format!("Spawning shell: {} (logs: {})", shell, log_path.display()));
+    print_info(&format!("Starting {} (logs: {})", shell, log_path.display()));
 
     let mut cmd = match shell {
         // Illogical Impulse family: parent and default child share the launcher
@@ -200,10 +200,10 @@ pub fn spawn_shell(shell: &str) -> anyhow::Result<()> {
 
     match cmd.spawn() {
         Ok(_) => {
-            print_success(&format!("Desktop shell '{}' started successfully!", shell));
+            print_success(&format!("Started {}", shell));
         }
         Err(e) => {
-            print_err(&format!("Failed to spawn shell '{}': {}", shell, e));
+            print_err(&format!("could not start {}: {}", shell, e));
         }
     }
 
@@ -233,9 +233,7 @@ pub fn spawn_shell(shell: &str) -> anyhow::Result<()> {
 }
 
 pub fn print_shell_list() {
-    println!("\n\x1b[1;35m===================================================================\x1b[0m");
-    println!("\x1b[1;36m                   OrbitOS Available Desktop Shells\x1b[0m");
-    println!("\x1b[1;35m===================================================================\x1b[0m");
+    println!("\n\x1b[1mAvailable desktop shells\x1b[0m");
     println!("  \x1b[1;34m├── Illogical Impulse\x1b[0m (selectable parent or specific child)");
     println!("  \x1b[1;32m│   ├── 1) illogical-impulse\x1b[0m : Default Illogical Impulse suite");
     println!("  \x1b[1;32m│   ├── 2) end4-pC\x1b[0m           : Material 3 Quickshell desktop");
@@ -249,14 +247,14 @@ pub fn print_shell_list() {
     println!("  \x1b[1;32m│   └── 7) noctalia\x1b[0m         : Noctalia Shell");
     println!("  \x1b[1;34m└── none\x1b[0m");
     println!("      Bare window manager without desktop shell widgets.");
-    println!("\x1b[1;35m===================================================================\x1b[0m\n");
+    println!();
 }
 
 pub fn print_shell_status() {
     let current = get_current_shell();
     let path = get_state_file_path();
-    println!("\x1b[1;34m[orbit-shell]\x1b[0m Active Runtime Shell: \x1b[1;32m{}\x1b[0m", current);
-    println!("\x1b[1;34m[orbit-shell]\x1b[0m State File: {}", path.display());
+    println!("Current shell: \x1b[1;32m{}\x1b[0m", current);
+    println!("State file: {}", path.display());
 }
 
 #[derive(Clone)]
@@ -285,7 +283,7 @@ impl fmt::Display for ShellOption {
 
 pub fn interactive_menu() -> anyhow::Result<()> {
     let current = get_current_shell();
-    println!("\n\x1b[1;35mOrbitOS Shell Switcher\x1b[0m (Current: \x1b[1;32m{}\x1b[0m)\n", current);
+    println!("\nCurrent shell: \x1b[1;32m{}\x1b[0m\n", current);
 
     // Tree order mirrors modules/desktop/shells.nix: families with selectable
     // parents, followed by their specific children.
@@ -353,7 +351,7 @@ pub fn interactive_menu() -> anyhow::Result<()> {
     match selection {
         Ok(choice) => {
             if choice.id == "quit" {
-                println!("Exiting without changes.");
+                println!("No changes.");
                 return Ok(());
             }
 
@@ -361,11 +359,11 @@ pub fn interactive_menu() -> anyhow::Result<()> {
                 kill_running_shells();
                 spawn_shell(normalized)?;
             } else {
-                print_err(&format!("Invalid selection '{}'", choice.id));
+                print_err(&format!("invalid selection '{}'", choice.id));
             }
         },
         Err(_) => {
-            println!("Exiting without changes.");
+            println!("No changes.");
         }
     }
 

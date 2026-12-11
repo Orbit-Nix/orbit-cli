@@ -56,11 +56,11 @@ pub fn clone_fork(fork_url: &str) -> Result<PathBuf> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .with_context(|| format!("Failed to run git clone for {}", normalized_url))?;
+        .with_context(|| format!("could not run git clone for {}", normalized_url))?;
 
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);
-        bail!("Failed to clone repository: {}", err_msg.trim());
+        bail!("git clone failed: {}", err_msg.trim());
     }
 
     Ok(dest)

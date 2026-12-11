@@ -39,21 +39,20 @@ pub fn store_secret(secret_type: &str, encryption: &str, explicit_flake: Option<
             let ssh_dir = home_dir.join(".ssh");
 
             if !ssh_dir.is_dir() {
-                print_err(&format!("directory {} does not exist.", ssh_dir.display()));
-                bail!("SSH directory does not exist");
+                bail!("{} does not exist", ssh_dir.display());
             }
 
             if let Some(parent) = archive.parent() {
                 fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+                    .with_context(|| format!("could not create {}", parent.display()))?;
             }
 
             print_step(&format!(
-                "Backing up {} to {}...",
+                "Backing up {} to {}",
                 ssh_dir.display(),
                 archive.display()
             ));
-            print_info("You will be prompted to set an age passphrase:");
+            print_info("Enter an age passphrase when asked.");
 
             let mut tar_cmd = Command::new("tar")
                 .arg("-cz")
@@ -64,9 +63,9 @@ pub fn store_secret(secret_type: &str, encryption: &str, explicit_flake: Option<
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .context("Failed to spawn tar")?;
+                .context("tar is not installed or not in PATH")?;
 
-            let tar_stdout = tar_cmd.stdout.take().context("Failed to capture tar stdout")?;
+            let tar_stdout = tar_cmd.stdout.take().context("could not read tar output")?;
 
             let mut age_cmd = Command::new("age");
             if encryption == "ssh" {
@@ -75,7 +74,7 @@ pub fn store_secret(secret_type: &str, encryption: &str, explicit_flake: Option<
                 if pub_key_path.exists() {
                     age_cmd.arg("-R").arg(&pub_key_path);
                 } else {
-                    print_info("No default id_ed25519.pub found, falling back to passphrase...");
+                    print_info("No id_ed25519.pub found, using a passphrase");
                     age_cmd.arg("-p");
                 }
             } else {
@@ -89,24 +88,22 @@ pub fn store_secret(secret_type: &str, encryption: &str, explicit_flake: Option<
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
 
-            let mut age_child = age_cmd.spawn().context("Failed to spawn age")?;
-            let age_status = age_child.wait().context("Failed waiting for age")?;
-            let tar_status = tar_cmd.wait().context("Failed waiting for tar")?;
+            let mut age_child = age_cmd.spawn().context("age is not installed or not in PATH")?;
+            let age_status = age_child.wait().context("could not wait for age")?;
+            let tar_status = tar_cmd.wait().context("could not wait for tar")?;
 
             if !age_status.success() || !tar_status.success() {
-                print_err("failed to encrypt or store SSH secrets.");
-                bail!("Secrets store failed");
+                bail!("encryption failed");
             }
 
             let _ = set_permissions(&archive, 0o644);
-            print_success(&format!("Encrypted SSH archive saved to {}", archive.display()));
+            print_success(&format!("Saved encrypted SSH keys to {}", archive.display()));
         }
         "wifi" => {
-            print_info("WiFi secrets support will be available soon.");
+            print_info("WiFi secrets are not supported yet.");
         }
         other => {
-            print_err(&format!("unknown secret type '{}'. Available: ssh, wifi", other));
-            bail!("Unknown secret type");
+            bail!("unknown secret type '{}'. available: ssh, wifi", other);
         }
     }
     Ok(())
@@ -130,13 +127,12 @@ pub fn restore_secret(
                 .unwrap_or_else(|| default_ssh_archive(explicit_flake));
 
             if !archive.is_file() {
-                print_err(&format!("encrypted SSH archive not found at: {}", archive.display()));
-                bail!("SSH archive does not exist");
+                bail!("no encrypted SSH archive at {}", archive.display());
             }
 
             let ssh_dir = home_dir.join(".ssh");
             print_sync(&format!(
-                "Restoring SSH keys for {} into {} from {}...",
+                "Restoring SSH keys for {} into {} from {}",
                 target_user.bold(),
                 ssh_dir.display(),
                 archive.display()
@@ -151,9 +147,9 @@ pub fn restore_secret(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .context("Failed to spawn age")?;
+                .context("age is not installed or not in PATH")?;
 
-            let age_stdout = age_cmd.stdout.take().context("Failed to capture age stdout")?;
+            let age_stdout = age_cmd.stdout.take().context("could not read age output")?;
 
             let mut tar_cmd = Command::new("tar")
                 .arg("-xz")
@@ -163,14 +159,13 @@ pub fn restore_secret(
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .context("Failed to spawn tar")?;
+                .context("tar is not installed or not in PATH")?;
 
-            let tar_status = tar_cmd.wait().context("Failed waiting on tar")?;
-            let age_status = age_cmd.wait().context("Failed waiting on age")?;
+            let tar_status = tar_cmd.wait().context("could not wait for tar")?;
+            let age_status = age_cmd.wait().context("could not wait for age")?;
 
             if !age_status.success() || !tar_status.success() {
-                print_err("decryption failed or incorrect passphrase.");
-                bail!("Secrets restore failed");
+                bail!("decryption failed (wrong passphrase?)");
             }
 
             let _ = Command::new("chown")
@@ -191,14 +186,13 @@ pub fn restore_secret(
                 }
             }
 
-            print_success(&format!("SSH keys successfully restored to {}/", ssh_dir.display()));
+            print_success(&format!("Restored SSH keys to {}", ssh_dir.display()));
         }
         "wifi" => {
-            print_info("WiFi secrets support will be available soon.");
+            print_info("WiFi secrets are not supported yet.");
         }
         other => {
-            print_err(&format!("unknown secret type '{}'. Available: ssh, wifi", other));
-            bail!("Unknown secret type");
+            bail!("unknown secret type '{}'. available: ssh, wifi", other);
         }
     }
     Ok(())

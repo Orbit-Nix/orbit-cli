@@ -10,7 +10,7 @@ use crate::installer::types::{
 pub fn write_account_files(repo_dir: &Path, account: &Account) -> Result<()> {
     let user_dir = repo_dir.join("users").join(&account.name);
     fs::create_dir_all(&user_dir)
-        .with_context(|| format!("Failed to create user directory: {}", user_dir.display()))?;
+        .with_context(|| format!("could not create {}", user_dir.display()))?;
 
     let file_path = user_dir.join("default.nix");
 
@@ -103,7 +103,7 @@ pub fn write_account_files(repo_dir: &Path, account: &Account) -> Result<()> {
     };
 
     fs::write(&file_path, content)
-        .with_context(|| format!("Failed to write {}", file_path.display()))?;
+        .with_context(|| format!("could not write {}", file_path.display()))?;
 
     // Home Manager file for normal users (desktop hosts expect it).
     if matches!(account.account_type, AccountType::User) {
@@ -171,7 +171,7 @@ pub fn write_account_files(repo_dir: &Path, account: &Account) -> Result<()> {
 pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
     let host_dir = repo_dir.join("hosts").join(&host.hostname);
     fs::create_dir_all(&host_dir)
-        .with_context(|| format!("Failed to create host directory: {}", host_dir.display()))?;
+        .with_context(|| format!("could not create {}", host_dir.display()))?;
 
     // 1. Create placeholder hardware-configuration.nix if not present
     let hw_file = host_dir.join("hardware-configuration.nix");
@@ -380,7 +380,7 @@ pub fn write_host_files(repo_dir: &Path, host: &HostConfig) -> Result<()> {
     );
 
     fs::write(&default_file, content)
-        .with_context(|| format!("Failed to write {}", default_file.display()))?;
+        .with_context(|| format!("could not write {}", default_file.display()))?;
 
     Ok(())
 }

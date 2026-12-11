@@ -180,7 +180,7 @@ pub fn sync_chats(custom_home: Option<&Path>) -> Result<usize> {
     let encoded_b64 = BASE64_STANDARD.encode(&top_proto);
 
     let conn = Connection::open(&db_path).with_context(|| {
-        format!("Failed to open SQLite database: {}", db_path.display())
+        format!("could not open {}", db_path.display())
     })?;
 
     conn.execute(
@@ -197,7 +197,7 @@ pub fn sync_chats(custom_home: Option<&Path>) -> Result<usize> {
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(FULL);");
 
     print_success(&format!(
-        "Antigravity IDE: Synced {} conversation histories to state.vscdb",
+        "Synced {} Antigravity conversations",
         count
     ));
     Ok(count)

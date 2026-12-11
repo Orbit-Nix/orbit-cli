@@ -11,7 +11,7 @@ pub fn update_flake(explicit_flake: Option<&Path>) -> Result<()> {
     let user_info = get_target_user();
 
     print_step(&format!(
-        "Updating flake inputs in {}...",
+        "Updating flake inputs in {}",
         flake_dir.display()
     ));
 
@@ -32,7 +32,7 @@ pub fn update_flake(explicit_flake: Option<&Path>) -> Result<()> {
         c
     };
 
-    run_interactive(&mut cmd).context("Failed to update flake inputs")?;
-    print_success("Flake inputs updated successfully.");
+    run_interactive(&mut cmd).context("could not update flake inputs")?;
+    print_success("Flake inputs updated");
     Ok(())
 }

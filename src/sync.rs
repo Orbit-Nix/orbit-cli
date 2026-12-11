@@ -15,15 +15,11 @@ pub fn sync_config(explicit_flake: Option<&Path>) -> Result<()> {
     let config_dir = detect_flake_dir(explicit_flake)?;
 
     if !config_dir.join(".git").exists() {
-        print_err(&format!(
-            "Configuration directory {} is not a git repository.",
-            config_dir.display()
-        ));
-        bail!("Git repository not found in config directory");
+        bail!("{} is not a git repository", config_dir.display());
     }
 
     print_sync(&format!(
-        "Syncing configuration repository at {}...",
+        "Syncing {}",
         config_dir.display()
     ));
 
@@ -34,22 +30,22 @@ pub fn sync_config(explicit_flake: Option<&Path>) -> Result<()> {
         .arg("status")
         .arg("--porcelain")
         .output()
-        .context("Failed to check git status")?;
+        .context("could not read git status")?;
 
     let dirty = !status_output.stdout.is_empty();
 
     if dirty {
-        print_warn("Local changes detected in the configuration directory!");
+        print_warn("Local changes in the config directory:");
         println!(
             "{}",
             String::from_utf8_lossy(&status_output.stdout).trim()
         );
         println!();
-        print_info("How would you like to proceed?");
-        println!("  1) {}", "Abort sync (preserve local changes unchanged)".bold());
-        println!("  2) {}", "Overwrite local changes (reset --hard origin/HEAD)".red().bold());
-        println!("  3) {}", "Overwrite remote changes (commit and force push)".yellow().bold());
-        print!("{}{} {} ", "[🗣? 🚀]".bold(), "⤷".bold(), "Select an option [1/2/3] (default 1):".bold());
+        print_info("Choose how to continue:");
+        println!("  1) {}", "Abort (keep local changes)".bold());
+        println!("  2) {}", "Discard local changes (reset to remote)".red().bold());
+        println!("  3) {}", "Push local changes (commit and force push)".yellow().bold());
+        print!("{} ", "Choose [1/2/3] (default 1):".bold());
         let _ = io::stdout().flush();
 
         let mut input = String::new();
@@ -58,7 +54,7 @@ pub fn sync_config(explicit_flake: Option<&Path>) -> Result<()> {
 
         match choice {
             "2" => {
-                print_step("Overwriting local changes with remote...");
+                print_step("Discarding local changes");
                 let mut fetch_cmd = Command::new("git");
                 fetch_cmd.arg("-C").arg(&config_dir).arg("fetch");
                 run_interactive(&mut fetch_cmd)?;
@@ -71,11 +67,11 @@ pub fn sync_config(explicit_flake: Option<&Path>) -> Result<()> {
                     .arg("--hard")
                     .arg("@{u}");
                 run_interactive(&mut reset_cmd)?;
-                print_success("Local changes overwritten successfully.");
+                print_success("Local changes discarded");
                 return Ok(());
             }
             "3" => {
-                print_step("Committing and pushing local changes to remote...");
+                print_step("Committing and pushing local changes");
                 let mut add_cmd = Command::new("git");
                 add_cmd.arg("-C").arg(&config_dir).arg("add").arg("-A");
                 run_interactive(&mut add_cmd)?;
@@ -96,21 +92,21 @@ pub fn sync_config(explicit_flake: Option<&Path>) -> Result<()> {
                     .arg("push")
                     .arg("--force-with-lease");
                 run_interactive(&mut push_cmd)?;
-                print_success("Remote repository updated successfully.");
+                print_success("Remote updated");
                 return Ok(());
             }
             _ => {
-                print_info("Sync aborted. Local changes were not modified.");
+                print_info("Aborted. Local changes kept.");
                 return Ok(());
             }
         }
     }
 
     // Safe git pull if working tree is clean
-    print_step("Pulling incoming changes from remote...");
+    print_step("Pulling from remote");
     let mut pull_cmd = Command::new("git");
     pull_cmd.arg("-C").arg(&config_dir).arg("pull");
-    run_interactive(&mut pull_cmd).context("Failed to git pull incoming changes")?;
-    print_success("Configuration synced successfully.");
+    run_interactive(&mut pull_cmd).context("git pull failed")?;
+    print_success("Config synced");
     Ok(())
 }

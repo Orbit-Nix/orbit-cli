@@ -58,15 +58,17 @@ In your `flake.nix`:
 > All commands but the builder (not implemented yet) will fail when ran on anything other than NixOS (including forks) as a safeguard so it doesn't mess with your system.
 
 ### 1. Interactive Imperative App Runner
-- **`orbit run <query>`** — Inpired by Yay, searches for any app in nixpkgs and let's you pick which to launch, like a search engine.
+- **`orbit run <query>`** — Searches nixpkgs, GitHub flakes, and AppImages, then installs/resolves and launches the selection.
   - Supports multi-selection
+  - When the same app exists in multiple sources, results are grouped into one entry and Orbit picks the best source (installed local, then nixpkgs, then flake, then AppImage) with fallback on failure.
   ```bash
-  orbit run <query> (e.g. sl)
+  orbit run zen-browser
   ```
-- **`orbit run-gui <query>`** — Same as above, but immediately launches the app after downloading. Meant for GUI apps.
+- **`orbit env <query>`** — Same search and picker, but drops you into a shell with the package(s) available instead of launching them.
   ```bash
-  orbit run-gui zen-browser
+  orbit env nodejs
   ```
+  `run-gui` still works as an alias for `run`.
 
 ### 2. System Rebuilder
 - **`orbit rebuild`**: Build and apply NixOS system configuration. (Uses the current host name)

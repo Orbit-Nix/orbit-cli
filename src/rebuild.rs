@@ -96,7 +96,7 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
 
     // Clean action (nh clean all)
     if opts.action.is_clean() {
-        print_step("Running nh clean all...");
+        print_step("Cleaning old generations");
         let mut cmd = Command::new("nh");
         cmd.arg("clean").arg("all");
         if opts.dry {
@@ -117,7 +117,7 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
     // Update flake inputs if requested (-u)
     if opts.update {
         print_sync(&format!(
-            "Updating flake inputs in {}...",
+            "Updating flake inputs in {}",
             flake_dir.display()
         ));
         let mut cmd = if user_info.username != "root" && std::env::var("SUDO_USER").is_err() {
@@ -142,13 +142,13 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
     // Handle VM build (-v)
     if opts.action.is_vm() {
         print_step(&format!(
-            "Building NixOS VM configuration for host: {}...",
+            "Building VM for {}",
             host.bold()
         ));
 
         let vms_dir = user_info.home_dir.join("vmachines");
         fs::create_dir_all(&vms_dir)
-            .with_context(|| format!("Failed to create VM directory at {}", vms_dir.display()))?;
+            .with_context(|| format!("could not create {}", vms_dir.display()))?;
 
         // Run nixos-rebuild build-vm
         let mut vm_cmd = Command::new("nixos-rebuild");
@@ -169,7 +169,7 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
         // Find result symlink
         let result_bin = Path::new("result/bin");
         if result_bin.is_dir() {
-            print_success(&format!("VM successfully built. Binaries available in {}", result_bin.display()));
+            print_success(&format!("VM built, binaries in {}", result_bin.display()));
             // Copy or link vm runner to ~/vmachines/
             if let Ok(entries) = fs::read_dir(result_bin) {
                 for entry in entries.flatten() {
@@ -178,10 +178,10 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
                         let vm_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                         let target_path = vms_dir.join(format!("{}-runner", vm_name));
                         let _ = fs::copy(&path, &target_path);
-                        print_step(&format!("VM runner copied to {}", target_path.display()));
+                        print_step(&format!("Runner copied to {}", target_path.display()));
                         
                         // Launch the VM
-                        print_step(&format!("Launching VM {}...", vm_name));
+                        print_step(&format!("Launching VM {}", vm_name));
                         let mut run_cmd = Command::new(&path);
                         run_cmd.current_dir(&vms_dir);
                         let _ = run_interactive(&mut run_cmd);
@@ -189,7 +189,7 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
                 }
             }
         } else {
-            print_step(&format!("VM files stored in {}", vms_dir.display()));
+            print_step(&format!("VM files in {}", vms_dir.display()));
         }
 
         return Ok(());
@@ -207,7 +207,7 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
     };
 
     print_step(&format!(
-        "Building and applying configuration ({}) for: {}...",
+        "Building {} for {}",
         display_action,
         host.bold()
     ));
@@ -243,9 +243,9 @@ pub fn execute_rebuild(opts: RebuildOptions) -> Result<()> {
             let ssh_dir = user_info.home_dir.join(".ssh");
             if secrets_archive.is_file() && !has_ssh_keys(&ssh_dir) {
                 println!();
-                print_info(&format!("No SSH keys detected in {}", ssh_dir.display()));
-                print_success(&format!("Found encrypted backup: {}", secrets_archive.display()));
-                if prompt_confirm("Would you like to restore ~/.ssh now?", true) {
+                print_info(&format!("No SSH keys in {}", ssh_dir.display()));
+                print_success(&format!("Found encrypted backup {}", secrets_archive.display()));
+                if prompt_confirm("Restore ~/.ssh now?", true) {
                     if let Err(e) = restore_ssh(Some(&secrets_archive), Some(&user_info.home_dir)) {
                         print_warn(&format!("SSH restore failed: {}", e));
                     }
@@ -273,7 +273,7 @@ fn reload_hyprland_if_running(target_user: &str, target_uid: u32) {
             .unwrap_or(false);
 
     if hyprland_running {
-        print_sync("Reloading Hyprland configuration...");
+        print_sync("Reloading Hyprland");
         let is_sudo = std::env::var("SUDO_USER").map(|u| u != "root").unwrap_or(false);
 
         let success = if is_sudo {
@@ -295,9 +295,9 @@ fn reload_hyprland_if_running(target_user: &str, target_uid: u32) {
         };
 
         if success {
-            print_success("Hyprland reloaded.");
+            print_success("Hyprland reloaded");
         } else {
-            print_warn("Could not reload Hyprland automatically.");
+            print_warn("could not reload Hyprland");
         }
     }
 }

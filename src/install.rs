@@ -12,7 +12,7 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
         // Launch the interactive architecture and host wizard
         if let Some(state) = crate::installer::run_installer()? {
             print_success(&format!(
-                "Installer wizard complete: {} account(s), {} host(s) configured.",
+                "Configured {} account(s) and {} host(s)",
                 state.accounts.len(),
                 state.hosts.len()
             ));
@@ -25,14 +25,14 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
                 .unwrap_or_else(|| "laptop".to_string());
 
             if state.bundle_ssh_secrets {
-                print_step("Bundling and encrypting SSH fleet identity with orbit secrets...");
+                print_step("Encrypting SSH identity");
                 let _ = crate::secrets::store_secret("ssh", "pass", None);
             }
 
             match state.chosen_deployment {
                 Some(crate::installer::types::DeploymentChoice::InstallLocal) => {
                     print_step(&format!(
-                        "Applying OrbitOS configuration for host '{}' on local machine...",
+                        "Applying config for '{}' locally",
                         primary_host
                     ));
                     let mut cmd = Command::new("sudo");
@@ -42,34 +42,34 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
                         .arg(format!("{}#{}", repo_dir.display(), primary_host));
 
                     let _ = run_interactive(&mut cmd);
-                    print_success("Local OrbitOS system installation complete!");
+                    print_success("Installed locally");
                 }
                 Some(crate::installer::types::DeploymentChoice::RemoteNixosAnywhere) => {
                     crate::util::print_info(&format!(
-                        "Configuration pushed to GitHub. To deploy to your remote machine via SSH, run:\n  nixos-anywhere --flake {}#{} root@<target-ip>",
+                        "Pushed to GitHub. Deploy over SSH with:\n  nixos-anywhere --flake {}#{} root@<target-ip>",
                         repo_dir.display(), primary_host
                     ));
                 }
                 Some(crate::installer::types::DeploymentChoice::BuildIsoFlashUsb) => {
                     crate::util::print_info(&format!(
-                        "Configuration pushed to GitHub. To build the bootable installer ISO, run:\n  nix build {}#nixosConfigurations.portable.config.system.build.isoImage",
+                        "Pushed to GitHub. Build the installer ISO with:\n  nix build {}#nixosConfigurations.portable.config.system.build.isoImage",
                         repo_dir.display()
                     ));
                 }
                 Some(crate::installer::types::DeploymentChoice::PushGitOnly) => {
                     print_success(&format!(
-                        "All configurations successfully saved and pushed to ~/OrbitOS ({}).",
+                        "Saved and pushed to ~/OrbitOS ({})",
                         state.github_fork
                     ));
                 }
                 Some(crate::installer::types::DeploymentChoice::BailOut) | None => {
-                    print_step("Installation cancelled and local state discarded.");
+                    print_step("Cancelled. Local state discarded.");
                 }
             }
 
             return Ok(());
         } else {
-            print_step("Installation wizard cancelled.");
+            print_step("Cancelled.");
             return Ok(());
         }
     }
@@ -88,7 +88,7 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
             } else {
                 target_orbitos.to_path_buf()
             };
-            print_step(&format!("Cloning config from {} into {}...", cfg, clone_dest.display()));
+            print_step(&format!("Cloning {} into {}", cfg, clone_dest.display()));
             let mut clone_cmd = Command::new("git");
             clone_cmd.arg("clone").arg(cfg).arg(&clone_dest);
             run_interactive(&mut clone_cmd)?;
@@ -96,13 +96,13 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
         } else {
             let src_path = Path::new(cfg);
             if !src_path.exists() {
-                bail!("Specified config path does not exist: {}", cfg);
+                bail!("config path does not exist: {}", cfg);
             }
             final_config_dir = src_path.to_path_buf();
         }
     } else {
         // Check current working directory
-        let cwd = std::env::current_dir().context("Failed to get current dir")?;
+        let cwd = std::env::current_dir().context("could not read current directory")?;
         let dir_name = cwd.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
         if cwd.join("flake.nix").exists()
@@ -111,7 +111,7 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
             || dir_name == "NixOS"
         {
             print_step(&format!(
-                "Using existing NixOS/Orbit configuration in {}",
+                "Using config in {}",
                 cwd.display()
             ));
             final_config_dir = cwd;
@@ -125,7 +125,7 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
             };
 
             print_step(&format!(
-                "Cloning default OrbitOS configuration into {}...",
+                "Cloning default OrbitOS config into {}",
                 clone_dest.display()
             ));
             if let Some(parent) = clone_dest.parent() {
@@ -140,7 +140,7 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
     }
 
     print_step(&format!(
-        "Configuration prepared at {}. Triggering orbit rebuild -u...",
+        "Config ready at {}, running orbit rebuild -u",
         final_config_dir.display()
     ));
 
@@ -154,7 +154,7 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
 
     // Fallback if orbit executable is not yet in PATH
     if run_interactive(&mut rebuild_cmd).is_err() {
-        print_step("Running nixos-rebuild switch --flake directly...");
+        print_step("Running nixos-rebuild switch");
         let mut fallback = Command::new("sudo");
         fallback
             .arg("nixos-rebuild")
@@ -164,6 +164,6 @@ pub fn install_orbit(custom_config: Option<&str>) -> Result<()> {
         run_interactive(&mut fallback)?;
     }
 
-    print_success("OrbitOS installation and rebuild complete!");
+    print_success("OrbitOS installed");
     Ok(())
 }

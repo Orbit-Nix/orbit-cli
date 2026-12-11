@@ -87,20 +87,19 @@ pub fn restore_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> R
     };
 
     if !archive.is_file() {
-        print_err(&format!("encrypted SSH archive not found at: {}", archive.display()));
-        anyhow::bail!("Encrypted SSH archive does not exist");
+        anyhow::bail!("no encrypted SSH archive at {}", archive.display());
     }
 
     let ssh_dir = home_dir.join(".ssh");
     print_sync(&format!(
-        "Restoring SSH keys for {} into {} from {}...",
+        "Restoring SSH keys for {} into {} from {}",
         target_user.bold(),
         ssh_dir.display(),
         archive.display()
     ));
 
     fs::create_dir_all(&ssh_dir)
-        .with_context(|| format!("Failed to create .ssh directory at {}", ssh_dir.display()))?;
+        .with_context(|| format!("could not create {}", ssh_dir.display()))?;
 
     // Pipe: age -d "$ARCHIVE" | tar -xz -C "$TARGET_HOME/"
     let mut age_cmd = Command::new("age")
@@ -110,9 +109,9 @@ pub fn restore_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> R
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("Failed to spawn 'age'. Is 'age' installed and in PATH?")?;
+        .context("age is not installed or not in PATH")?;
 
-    let age_stdout = age_cmd.stdout.take().context("Failed to capture age stdout")?;
+    let age_stdout = age_cmd.stdout.take().context("could not read age output")?;
 
     let mut tar_cmd = Command::new("tar")
         .arg("-xz")
@@ -122,14 +121,13 @@ pub fn restore_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> R
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("Failed to spawn 'tar'. Is 'tar' installed and in PATH?")?;
+        .context("tar is not installed or not in PATH")?;
 
-    let tar_status = tar_cmd.wait().context("Failed waiting on tar command")?;
-    let age_status = age_cmd.wait().context("Failed waiting on age command")?;
+    let tar_status = tar_cmd.wait().context("could not wait for tar")?;
+    let age_status = age_cmd.wait().context("could not wait for age")?;
 
     if !age_status.success() || !tar_status.success() {
-        print_err("decryption failed or incorrect passphrase.");
-        anyhow::bail!("SSH restoration failed during decryption or decompression");
+        anyhow::bail!("decryption failed (wrong passphrase?)");
     }
 
     // Set user ownership and POSIX permissions (700 for .ssh, 600 for keys, 644 for .pub)
@@ -153,7 +151,7 @@ pub fn restore_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> R
     }
 
     print_success(&format!(
-        "SSH keys successfully restored to {}/",
+        "Restored SSH keys to {}",
         ssh_dir.display()
     ));
     Ok(())
@@ -174,16 +172,15 @@ pub fn backup_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> Re
 
     let ssh_dir = home_dir.join(".ssh");
     if !ssh_dir.is_dir() {
-        print_err(&format!("directory {} does not exist.", ssh_dir.display()));
-        anyhow::bail!("SSH directory does not exist");
+        anyhow::bail!("{} does not exist", ssh_dir.display());
     }
 
-    print_step(&format!("Backing up {} to {}...", ssh_dir.display(), archive.display()));
-    print_info("You will be prompted to set an age passphrase:");
+    print_step(&format!("Backing up {} to {}", ssh_dir.display(), archive.display()));
+    print_info("Enter an age passphrase when asked.");
 
     if let Some(parent) = archive.parent() {
         fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+            .with_context(|| format!("could not create {}", parent.display()))?;
     }
 
     // Pipe: tar -cz -C "$TARGET_HOME" .ssh | age -p -o "$ARCHIVE"
@@ -196,9 +193,9 @@ pub fn backup_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> Re
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("Failed to spawn 'tar'. Is 'tar' installed and in PATH?")?;
+        .context("tar is not installed or not in PATH")?;
 
-    let tar_stdout = tar_cmd.stdout.take().context("Failed to capture tar stdout")?;
+    let tar_stdout = tar_cmd.stdout.take().context("could not read tar output")?;
 
     let mut age_cmd = Command::new("age")
         .arg("-p")
@@ -208,17 +205,16 @@ pub fn backup_ssh(archive_path: Option<&Path>, custom_home: Option<&Path>) -> Re
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("Failed to spawn 'age'. Is 'age' installed and in PATH?")?;
+        .context("age is not installed or not in PATH")?;
 
-    let age_status = age_cmd.wait().context("Failed waiting on age command")?;
-    let tar_status = tar_cmd.wait().context("Failed waiting on tar command")?;
+    let age_status = age_cmd.wait().context("could not wait for age")?;
+    let tar_status = tar_cmd.wait().context("could not wait for tar")?;
 
     if !age_status.success() || !tar_status.success() {
-        print_err("failed to encrypt or compress SSH directory.");
-        anyhow::bail!("SSH backup failed");
+        anyhow::bail!("encryption failed");
     }
 
     let _ = set_permissions(&archive, 0o644);
-    print_success(&format!("Encrypted SSH archive saved to {}", archive.display()));
+    print_success(&format!("Saved encrypted SSH keys to {}", archive.display()));
     Ok(())
 }
