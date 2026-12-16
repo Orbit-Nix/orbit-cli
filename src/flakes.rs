@@ -179,11 +179,72 @@ fn store_cache(query: &str, hits: &[FlakeHit]) {
     }
 }
 
+/// Tokenize query into words for flexible matching.
+fn tokenize(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Generate query variants for better search coverage.
+fn query_variants(query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut variants = vec![q.clone()];
+    if q.contains(' ') {
+        variants.push(q.replace(' ', "-"));
+    }
+    if q.contains('-') {
+        variants.push(q.replace('-', " "));
+    }
+    let no_punct: String = q.chars().filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace()).collect();
+    if no_punct != q {
+        variants.push(no_punct);
+    }
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
 /// Search GitHub for repos whose name matches `query` and that ship a flake.nix.
 fn search_github(query: &str) -> Vec<FlakeHit> {
-    if let Some(hits) = cached(query) {
-        return hits;
+    let variants = query_variants(query);
+    let mut all_hits = Vec::new();
+    let mut seen_repos = std::collections::HashSet::new();
+    
+    for variant in variants {
+        if let Some(hits) = cached(&variant) {
+            for h in hits {
+                if seen_repos.insert(h.name.clone()) {
+                    all_hits.push(h);
+                }
+            }
+            continue;
+        }
+        let hits = search_github_single(&variant);
+        for h in hits {
+            if seen_repos.insert(h.name.clone()) {
+                all_hits.push(h);
+            }
+        }
     }
+    
+    // Rank: owned > exact repo name > prefix > token match > stars
+    let tokens = tokenize(query);
+    all_hits.sort_by_key(|h| {
+        let repo = h.name.split('/').nth(1).unwrap_or("").to_lowercase();
+        let exact = repo == query.to_lowercase();
+        let prefix = repo.starts_with(&query.to_lowercase());
+        let token_score = tokens.iter().filter(|t| repo.contains(t.as_str())).count();
+        (!h.owned, !exact, !prefix, std::cmp::Reverse(token_score), std::cmp::Reverse(h.stars))
+    });
+    all_hits.truncate(MAX_CANDIDATES);
+    all_hits
+}
+
+fn search_github_single(query: &str) -> Vec<FlakeHit> {
     let use_gh = gh_available();
     let me = github_user();
 
@@ -249,10 +310,10 @@ fn search_github(query: &str) -> Vec<FlakeHit> {
 
 /// All flake candidates for a plain-name query: aliases first, then GitHub search.
 pub fn find(query: &str) -> Vec<FlakeHit> {
-    let ql = query.to_lowercase();
+    let tokens = tokenize(query);
     let mut out: Vec<FlakeHit> = read_aliases()
         .into_iter()
-        .filter(|(name, _)| name.to_lowercase().contains(&ql))
+        .filter(|(name, _)| tokens_match(&name.to_lowercase(), &tokens))
         .map(|(name, flake_ref)| FlakeHit {
             name: name.clone(),
             flake_ref,
@@ -262,7 +323,11 @@ pub fn find(query: &str) -> Vec<FlakeHit> {
             alias: true,
         })
         .collect();
-    out.sort_by_key(|h| h.name.to_lowercase() != ql);
+    out.sort_by_key(|h| {
+        let exact = h.name.to_lowercase() == query.to_lowercase();
+        let prefix = h.name.to_lowercase().starts_with(&query.to_lowercase());
+        (!exact, !prefix, h.name.len())
+    });
 
     for hit in search_github(query) {
         let dup = out.iter().any(|a| a.flake_ref.eq_ignore_ascii_case(&hit.flake_ref));
@@ -271,6 +336,11 @@ pub fn find(query: &str) -> Vec<FlakeHit> {
         }
     }
     out
+}
+
+/// Check if all query tokens are present in haystack (any order).
+fn tokens_match(hay: &str, tokens: &[String]) -> bool {
+    tokens.iter().all(|t| hay.contains(t.as_str()))
 }
 
 /// Exact alias lookup (used for `orbit run <alias>` short-circuit).

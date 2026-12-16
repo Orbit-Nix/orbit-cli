@@ -134,29 +134,49 @@ fn item_name(item: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Tokenize query into words for flexible matching.
+fn tokenize(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Check if all query tokens are present in haystack (any order).
+fn tokens_match(hay: &str, tokens: &[String]) -> bool {
+    let hay = hay.to_lowercase();
+    tokens.iter().all(|t| hay.contains(t))
+}
+
 pub fn find(query: &str) -> Vec<AppImageHit> {
     let Some(items) = fetch_feed() else { return Vec::new() };
-    let q = query.to_lowercase();
+    let tokens = tokenize(query);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for item in &items {
         let Some(name) = item_name(item) else { continue };
         let desc = item.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
         let hay = format!("{} {}", name.to_lowercase(), desc.as_deref().unwrap_or("").to_lowercase());
-        if !hay.contains(&q) {
+        if !tokens_match(&hay, &tokens) {
             continue;
         }
         let repo = extract_repo(item);
         let link = repo.as_ref().map(|r| format!("https://github.com/{}", r));
         out.push(AppImageHit { name, description: desc, repo, link });
-        if out.len() >= MAX_CANDIDATES {
-            break;
-        }
     }
-    // rank: exact name > prefix > contains
+    // rank: exact name > prefix > token match quality > stars (if available)
     out.sort_by_key(|h| {
         let n = h.name.to_lowercase();
-        (n != q, !n.starts_with(&q), n)
+        let exact = n == query.to_lowercase();
+        let prefix = n.starts_with(&query.to_lowercase());
+        let token_score = tokens.iter().filter(|t| n.contains(t.as_str())).count();
+        (!exact, !prefix, std::cmp::Reverse(token_score), n)
     });
+    out.truncate(MAX_CANDIDATES);
     out
 }
 

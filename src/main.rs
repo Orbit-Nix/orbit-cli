@@ -5,6 +5,7 @@ mod appimages;
 mod animation;
 mod chats;
 mod cli;
+mod deb;
 mod distro;
 mod fetch;
 mod install;
@@ -132,11 +133,11 @@ fn real_main() -> anyhow::Result<()> {
         Some(Commands::Shell { shell }) => {
             shell::handle_shell_command(shell)?;
         }
-        Some(Commands::Run { query }) => {
-            run::handle_run(&query, true)?;
+        Some(Commands::Run { query, sources }) => {
+            run::handle_run(&query, true, &sources)?;
         }
-        Some(Commands::Env { query }) => {
-            run::handle_run(&query, false)?;
+        Some(Commands::Env { query, sources }) => {
+            run::handle_run(&query, false, &sources)?;
         }
         Some(Commands::Update) => {
             update::update_flake(cli.flake.as_deref())?;

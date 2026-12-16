@@ -2,16 +2,29 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::appimages;
+use crate::deb;
 use crate::flakes;
 use crate::util::{print_err, run_interactive, with_loading};
+
+/// Simple URL encoding for cache keys.
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{:02X}", b),
+        })
+        .collect()
+}
 
 //=========================================#
 //            PACKAGE SEARCH TYPES         #
@@ -22,7 +35,7 @@ struct SearchResponse {
     results: Option<Vec<SearchResult>>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 struct SearchResult {
     package_attr_name: Option<String>,
     package_pname: Option<String>,
@@ -45,37 +58,105 @@ fn is_installed(pkg_name: &str, main_prog: Option<&str>) -> bool {
     has_cmd(pkg_name)
 }
 
-fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
-    // 1. Try nh search packages <query> --json --limit 20
-    let nh_out = Command::new("nh")
-        .arg("search")
-        .arg("packages")
-        .arg(query)
-        .arg("--json")
-        .arg("--limit")
-        .arg("20")
-        .output();
+/// Cache for nixpkgs search results.
+fn nixpkgs_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .map(|d| d.join("orbit").join("nixpkgs-search"))
+}
 
-    if let Ok(out) = nh_out {
-        if out.status.success() {
-            if let Ok(parsed) = serde_json::from_slice::<SearchResponse>(&out.stdout) {
-                if let Some(mut results) = parsed.results {
-                    if !results.is_empty() {
-                        results.sort_by(|a, b| {
-                            let a_name = a.package_attr_name.as_deref().unwrap_or("");
-                            let b_name = b.package_attr_name.as_deref().unwrap_or("");
-                            let a_exact = a_name == query;
-                            let b_exact = b_name == query;
-                            b_exact.cmp(&a_exact)
-                        });
-                        return Ok(results);
+fn cache_nixpkgs(query: &str, results: &[SearchResult]) {
+    let Some(dir) = nixpkgs_cache_dir() else { return };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{}.json", urlencode(&query.to_lowercase())));
+    if let Ok(bytes) = serde_json::to_vec(results) {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+fn load_nixpkgs_cache(query: &str) -> Option<Vec<SearchResult>> {
+    let path = nixpkgs_cache_dir()?.join(format!("{}.json", urlencode(&query.to_lowercase())));
+    let meta = fs::metadata(&path).ok()?;
+    let age = SystemTime::now().duration_since(meta.modified().ok()?).ok()?;
+    if age > Duration::from_secs(24 * 3600) {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
+    // Try cache first (stale-while-revalidate would be better but keep simple for now)
+    if let Some(cached) = load_nixpkgs_cache(query) {
+        if !cached.is_empty() {
+            return Ok(cached);
+        }
+    }
+
+    let variants = query_variants(query);
+    let mut all_results = Vec::new();
+    let mut seen_attrs = std::collections::HashSet::new();
+
+    for variant in variants {
+        // 1. Try nh search packages <variant> --json --limit 30
+        let nh_out = Command::new("nh")
+            .arg("search")
+            .arg("packages")
+            .arg(&variant)
+            .arg("--json")
+            .arg("--limit")
+            .arg("30")
+            .output();
+
+        if let Ok(out) = nh_out {
+            if out.status.success() {
+                if let Ok(parsed) = serde_json::from_slice::<SearchResponse>(&out.stdout) {
+                    if let Some(mut results) = parsed.results {
+                        for r in results {
+                            if let Some(attr) = &r.package_attr_name {
+                                if seen_attrs.insert(attr.clone()) {
+                                    all_results.push(r);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // 2. Fallback to nix search nixpkgs <query> --json
+    if !all_results.is_empty() {
+        // Sort: exact attr match > exact pname match > prefix > rest
+        all_results.sort_by(|a, b| {
+            let a_attr = a.package_attr_name.as_deref().unwrap_or("");
+            let b_attr = b.package_attr_name.as_deref().unwrap_or("");
+            let a_pname = a.package_pname.as_deref().unwrap_or("");
+            let b_pname = b.package_pname.as_deref().unwrap_or("");
+            let a_exact_attr = a_attr == query;
+            let b_exact_attr = b_attr == query;
+            let a_exact_pname = a_pname == query;
+            let b_exact_pname = b_pname == query;
+            let a_prefix = a_attr.starts_with(query) || a_pname.starts_with(query);
+            let b_prefix = b_attr.starts_with(query) || b_pname.starts_with(query);
+            (
+                !a_exact_attr,
+                !a_exact_pname,
+                !a_prefix,
+                a_attr.len(),
+            ).cmp(&(
+                !b_exact_attr,
+                !b_exact_pname,
+                !b_prefix,
+                b_attr.len(),
+            ))
+        });
+        cache_nixpkgs(query, &all_results);
+        return Ok(all_results);
+    }
+
+    // 2. Fallback to nix search nixpkgs <query> --json (only first variant to avoid too many calls)
     let nix_out = Command::new("nix")
         .args(["--quiet", "search", "nixpkgs", query, "--json"])
         .output()
@@ -106,6 +187,7 @@ fn query_packages(query: &str) -> Result<Vec<SearchResult>> {
         }
     }
 
+    cache_nixpkgs(query, &results);
     Ok(results)
 }
 
@@ -163,6 +245,13 @@ enum Source {
         repo: Option<String>,
         link: Option<String>,
     },
+    Deb {
+        name: String,
+        description: Option<String>,
+        repo: String,
+        asset_name: String,
+        download_url: String,
+    },
 }
 
 impl Source {
@@ -171,6 +260,7 @@ impl Source {
             Source::Nixpkg { .. } => "nixpkgs",
             Source::Flake { .. } => "flake",
             Source::AppImage { .. } => "appimage",
+            Source::Deb { .. } => "deb",
         }
     }
 
@@ -179,6 +269,7 @@ impl Source {
             Source::Nixpkg { .. } => 0,
             Source::Flake { .. } => 1,
             Source::AppImage { .. } => 2,
+            Source::Deb { .. } => 3,
         }
     }
 
@@ -187,6 +278,7 @@ impl Source {
             Source::Nixpkg { installed, .. } => *installed,
             Source::Flake { .. } => false,
             Source::AppImage { name, .. } => appimages::cached_path(name).is_some(),
+            Source::Deb { name, .. } => deb::cached_built_path(name).is_some(),
         }
     }
 }
@@ -212,6 +304,19 @@ impl std::error::Error for SourceFailed {}
 
 fn norm_key(name: &str) -> String {
     name.trim().to_lowercase()
+}
+
+/// Normalize name for cross-source grouping: strip non-alphanumeric, collapse separators.
+fn norm_group_key(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
 }
 
 fn entry_has_installed(e: &Entry) -> bool {
@@ -246,6 +351,9 @@ fn same_source(a: &Source, b: &Source) -> bool {
         (Source::AppImage { name: a1, repo: ra, .. }, Source::AppImage { name: b1, repo: rb, .. }) => {
             a1.eq_ignore_ascii_case(b1) || (ra.is_some() && ra == rb)
         }
+        (Source::Deb { repo: a1, asset_name: a2, .. }, Source::Deb { repo: b1, asset_name: b2, .. }) => {
+            a1.eq_ignore_ascii_case(b1) && a2 == b2
+        }
         _ => false,
     }
 }
@@ -255,14 +363,39 @@ fn flake_display_name(hit: &flakes::FlakeHit) -> String {
     hit.name.split('/').last().unwrap_or(&hit.name).to_string()
 }
 
-fn collect_entries(query: &str, include_appimages: bool) -> Vec<Entry> {
-    let (q1, q2) = (query.to_string(), query.to_string());
+/// Normalize query variants for better search coverage.
+fn query_variants(query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    let mut variants = vec![q.clone()];
+    // space <-> hyphen
+    if q.contains(' ') {
+        variants.push(q.replace(' ', "-"));
+    }
+    if q.contains('-') {
+        variants.push(q.replace('-', " "));
+    }
+    // remove punctuation
+    let no_punct: String = q.chars().filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace()).collect();
+    if no_punct != q {
+        variants.push(no_punct);
+    }
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+fn collect_entries(query: &str, include_appimages: bool, include_deb: bool) -> Vec<Entry> {
+    let q1 = query.to_string();
+    let q2 = query.to_string();
+    let q3 = query.to_string();
 
     let gh = std::thread::spawn(move || flakes::find(&q1));
     let app = include_appimages.then(|| std::thread::spawn(move || appimages::find(&q2)));
+    let deb = include_deb.then(|| std::thread::spawn(move || deb::find(&q3)));
     let nix_results = query_packages(query).unwrap_or_default();
     let flake_results = gh.join().unwrap_or_default();
     let app_results = app.and_then(|h| h.join().ok()).unwrap_or_default();
+    let deb_results = deb.and_then(|h| h.join().ok()).unwrap_or_default();
 
     let mut entries: Vec<Entry> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -271,7 +404,7 @@ fn collect_entries(query: &str, include_appimages: bool) -> Vec<Entry> {
     let (top_flakes, rest_flakes): (Vec<_>, Vec<_>) = flake_results.into_iter().partition(|h| h.alias || h.owned);
     for hit in top_flakes {
         let display = flake_display_name(&hit);
-        let key = norm_key(&display);
+        let key = norm_group_key(&display);
         let desc = hit.description.clone();
         merge_source(&mut entries, &mut index, key, display, desc, Source::Flake {
             flake_ref: hit.flake_ref,
@@ -287,7 +420,7 @@ fn collect_entries(query: &str, include_appimages: bool) -> Vec<Entry> {
     for pkg in nix_results {
         let attr = pkg.package_attr_name.clone().unwrap_or_else(|| "unknown".to_string());
         let pname = pkg.package_pname.clone().unwrap_or_else(|| attr.clone());
-        let key = norm_key(&pname);
+        let key = norm_group_key(&pname);
         let main_prog = pkg.package_mainProgram.clone().unwrap_or_else(|| attr.clone());
         let installed = is_installed(&attr, pkg.package_mainProgram.as_deref());
         merge_source(&mut entries, &mut index, key, pname.clone(), pkg.package_description.clone(), Source::Nixpkg {
@@ -302,7 +435,7 @@ fn collect_entries(query: &str, include_appimages: bool) -> Vec<Entry> {
     // 3. remaining flakes
     for hit in rest_flakes {
         let display = flake_display_name(&hit);
-        let key = norm_key(&display);
+        let key = norm_group_key(&display);
         let desc = hit.description.clone();
         merge_source(&mut entries, &mut index, key, display, desc, Source::Flake {
             flake_ref: hit.flake_ref,
@@ -316,13 +449,26 @@ fn collect_entries(query: &str, include_appimages: bool) -> Vec<Entry> {
 
     // 4. appimages
     for hit in app_results {
-        let key = norm_key(&hit.name);
+        let key = norm_group_key(&hit.name);
         let desc = hit.description.clone();
         merge_source(&mut entries, &mut index, key, hit.name.clone(), desc, Source::AppImage {
             name: hit.name,
             description: hit.description,
             repo: hit.repo,
             link: hit.link,
+        });
+    }
+
+    // 5. debs
+    for hit in deb_results {
+        let key = norm_group_key(&hit.name);
+        let desc = hit.description.clone();
+        merge_source(&mut entries, &mut index, key, hit.name.clone(), desc, Source::Deb {
+            name: hit.name,
+            description: hit.description,
+            repo: hit.repo,
+            asset_name: hit.asset_name,
+            download_url: hit.download_url,
         });
     }
 
@@ -339,23 +485,52 @@ fn prompt_line(msg: &str) -> Option<String> {
     Some(input.trim().to_string())
 }
 
+/// Sanitize description: strip HTML tags, collapse whitespace, truncate to max_len.
+fn sanitize_desc(desc: &str, max_len: usize) -> String {
+    // Strip HTML tags
+    let mut out = String::with_capacity(desc.len());
+    let mut in_tag = false;
+    for c in desc.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                continue;
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    // Collapse whitespace
+    let collapsed: String = out
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Truncate
+    if collapsed.chars().count() > max_len {
+        format!("{}...", collapsed.chars().take(max_len).collect::<String>())
+    } else {
+        collapsed
+    }
+}
+
 fn print_entries(entries: &[Entry]) {
     println!();
     for (i, e) in entries.iter().enumerate().rev() {
         let num = format!("{:>3}", i + 1).bold().green();
 
-        let mut kinds: Vec<&str> = Vec::new();
         let mut version = String::new();
         let mut tag = String::new();
+        let mut source_tags: Vec<String> = Vec::new();
         for s in &e.sources {
-            let kind = match s {
+            match s {
                 Source::Nixpkg { version: v, .. } => {
                     if version.is_empty() {
                         if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
                             version = format!(" {}", format!("({})", v).yellow());
                         }
                     }
-                    "nixpkgs"
+                    source_tags.push("nixpkgs".cyan().to_string());
                 }
                 Source::Flake { owned, alias, .. } => {
                     if *alias {
@@ -363,27 +538,34 @@ fn print_entries(entries: &[Entry]) {
                     } else if *owned && tag.is_empty() {
                         tag = format!(" {}", "yours".blue());
                     }
-                    "flake"
+                    source_tags.push("flake".magenta().to_string());
                 }
-                Source::AppImage { .. } => "appimage",
-            };
-            if !kinds.contains(&kind) {
-                kinds.push(kind);
+                Source::AppImage { .. } => {
+                    source_tags.push("appimage".yellow().to_string());
+                }
+                Source::Deb { .. } => {
+                    source_tags.push("deb".red().to_string());
+                }
             }
         }
 
         let installed = if entry_has_installed(e) { format!("  {}", "installed".green()) } else { String::new() };
+        let tags_display = if source_tags.is_empty() {
+            String::new()
+        } else {
+            format!(" <{}>", source_tags.join("> <"))
+        };
         println!(
             "{} {}{} {}{}{}",
             num,
             e.display.bold(),
             version,
-            format!("<{}>", kinds.join(", ")).cyan(),
+            tags_display,
             tag,
             installed
         );
         if let Some(desc) = e.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-            println!("      {}", desc.dimmed());
+            println!("      {}", sanitize_desc(desc, 100).dimmed());
         }
     }
     println!();
@@ -571,13 +753,32 @@ fn run_source(source: &Source, is_gui: bool) -> Result<()> {
             let path = fetch_appimage(&hit)?;
             run_appimage_file(&path, is_gui)
         }
+        Source::Deb { name, description, repo, asset_name, download_url } => {
+            if !is_gui {
+                bail!(".deb packages only run with 'orbit run'.");
+            }
+            let hit = deb::DebHit {
+                name: name.clone(),
+                description: description.clone(),
+                repo: repo.clone(),
+                asset_name: asset_name.clone(),
+                download_url: download_url.clone(),
+            };
+            let result_dir = deb::fetch_and_build(&hit)?;
+            if let Some(exe) = deb::find_main_executable(&result_dir) {
+                Command::new(&exe).status().map_err(|e| anyhow!(e))?;
+                Ok(())
+            } else {
+                bail!("no executable found in built .deb for {}", name)
+            }
+        }
     }
 }
 
 fn try_launch_entry(entry: &Entry, is_gui: bool) -> Result<()> {
     let mut last_err: Option<anyhow::Error> = None;
     for source in ordered_sources(entry) {
-        if !is_gui && matches!(source, Source::AppImage { .. }) {
+        if !is_gui && matches!(source, Source::AppImage { .. } | Source::Deb { .. }) {
             continue;
         }
         match run_source(&source, is_gui) {
@@ -596,12 +797,13 @@ fn try_launch_multi(entries: &[Entry], is_gui: bool) -> Result<()> {
     let mut nix_targets: Vec<String> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut appimage_hits: Vec<appimages::AppImageHit> = Vec::new();
+    let mut deb_hits: Vec<deb::DebHit> = Vec::new();
     let mut gui_prog: Option<String> = None;
 
     for e in entries {
         let mut picked = false;
         for source in ordered_sources(e) {
-            if !is_gui && matches!(source, Source::AppImage { .. }) {
+            if !is_gui && matches!(source, Source::AppImage { .. } | Source::Deb { .. }) {
                 continue;
             }
             match &source {
@@ -626,6 +828,15 @@ fn try_launch_multi(entries: &[Entry], is_gui: bool) -> Result<()> {
                         link: link.clone(),
                     });
                 }
+                Source::Deb { name, description, repo, asset_name, download_url } => {
+                    deb_hits.push(deb::DebHit {
+                        name: name.clone(),
+                        description: description.clone(),
+                        repo: repo.clone(),
+                        asset_name: asset_name.clone(),
+                        download_url: download_url.clone(),
+                    });
+                }
             }
             picked = true;
             break;
@@ -643,6 +854,14 @@ fn try_launch_multi(entries: &[Entry], is_gui: bool) -> Result<()> {
         let path = fetch_appimage(hit)?;
         run_appimage_file(&path, is_gui)?;
     }
+    for hit in &deb_hits {
+        let result_dir = deb::fetch_and_build(hit)?;
+        if let Some(exe) = deb::find_main_executable(&result_dir) {
+            Command::new(&exe).status().map_err(|e| anyhow!(e))?;
+        } else {
+            bail!("no executable found in built .deb for {}", hit.name);
+        }
+    }
     Ok(())
 }
 
@@ -655,11 +874,65 @@ fn is_appimage_path(query: &str) -> bool {
     query.to_lowercase().ends_with(".appimage")
 }
 
-fn run_query(query: &str, is_gui: bool) -> Result<()> {
-    // 0. A downloaded AppImage on disk.
+/// A local .deb path given as the query (e.g. `./app.deb`).
+fn is_deb_path(query: &str) -> bool {
+    query.to_lowercase().ends_with(".deb")
+}
+
+/// Parse sources filter from CLI args.
+fn parse_sources(sources: &[String]) -> (bool, bool, bool, bool) {
+    if sources.is_empty() {
+        return (true, true, true, true); // all enabled by default
+    }
+    let mut nixpkgs = false;
+    let mut flake = false;
+    let mut appimage = false;
+    let mut deb = false;
+    for s in sources {
+        let parts: Vec<&str> = s.split(',').collect();
+        for p in parts {
+            match p.trim().to_lowercase().as_str() {
+                "nixpkgs" | "nix" => nixpkgs = true,
+                "flake" | "github" => flake = true,
+                "appimage" | "appimages" => appimage = true,
+                "deb" | "debs" => deb = true,
+                "all" => {
+                    nixpkgs = true;
+                    flake = true;
+                    appimage = true;
+                    deb = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    (nixpkgs, flake, appimage, deb)
+}
+
+fn run_query(query: &str, is_gui: bool, sources: &[String]) -> Result<()> {
+    let (enable_nixpkgs, enable_flake, enable_appimage, enable_deb) = parse_sources(sources);
+
+    // 0. A local .deb file on disk.
+    if is_deb_path(query) {
+        if !is_gui {
+            bail!(".deb packages only run with 'orbit run'.");
+        }
+        if !enable_deb {
+            bail!(".deb source is disabled (use --source deb to enable).");
+        }
+        let path = Path::new(query)
+            .canonicalize()
+            .with_context(|| format!("no such file: {}", query))?;
+        return deb::run_local_deb(&path, is_gui);
+    }
+
+    // 0b. A downloaded AppImage on disk.
     if is_appimage_path(query) {
         if !is_gui {
             bail!("AppImages only run with 'orbit run'.");
+        }
+        if !enable_appimage {
+            bail!("AppImage source is disabled (use --source appimage to enable).");
         }
         let path = Path::new(query)
             .canonicalize()
@@ -669,41 +942,64 @@ fn run_query(query: &str, is_gui: bool) -> Result<()> {
 
     // 1. Explicit flake refs and exact aliases skip searching entirely.
     if let Some(flake_ref) = flakes::explicit_ref(query).or_else(|| flakes::exact_alias(query)) {
+        if !enable_flake {
+            bail!("flake source is disabled (use --source flake to enable).");
+        }
         let Some(flake_ref) = resolve_flake(&flake_ref)? else { return Ok(()) };
         build_targets(&flake_prog_name(&flake_ref), vec![flake_ref.clone()])?;
         return launch_flake(&flake_ref, is_gui);
     }
 
-    // 2. Search nixpkgs, GitHub flakes, and AppImages side by side.
+    // 2. Search nixpkgs, GitHub flakes, AppImages, and debs side by side.
     let q = query.to_string();
     let entries = with_loading(&format!("Searching for '{}'", query), move || {
-        collect_entries(&q, is_gui)
+        collect_entries(&q, enable_appimage && is_gui, enable_deb && is_gui)
     });
 
-    if entries.is_empty() {
+    // Filter entries by enabled sources
+    let filtered_entries: Vec<Entry> = entries
+        .into_iter()
+        .filter_map(|mut e| {
+            e.sources.retain(|s| {
+                match s {
+                    Source::Nixpkg { .. } => enable_nixpkgs,
+                    Source::Flake { .. } => enable_flake,
+                    Source::AppImage { .. } => enable_appimage,
+                    Source::Deb { .. } => enable_deb,
+                }
+            });
+            if e.sources.is_empty() {
+                None
+            } else {
+                Some(e)
+            }
+        })
+        .collect();
+
+    if filtered_entries.is_empty() {
         print_err(&format!("no results for '{}'.", query));
         return Ok(());
     }
 
-    print_entries(&entries);
+    print_entries(&filtered_entries);
     let Some(input) = prompt_line("Select (e.g. 1 3 5-7):") else {
         return Ok(());
     };
-    let selected = parse_selection(&input, entries.len());
+    let selected = parse_selection(&input, filtered_entries.len());
     if selected.is_empty() {
         print_err("nothing selected.");
         return Ok(());
     }
 
-    let selected_entries: Vec<Entry> = selected.into_iter().map(|i| entries[i].clone()).collect();
+    let selected_entries: Vec<Entry> = selected.into_iter().map(|i| filtered_entries[i].clone()).collect();
     if selected_entries.len() == 1 {
         return try_launch_entry(&selected_entries[0], is_gui);
     }
     try_launch_multi(&selected_entries, is_gui)
 }
 
-pub fn handle_run(query: &str, is_gui: bool) -> Result<()> {
-    match run_query(query, is_gui) {
+pub fn handle_run(query: &str, is_gui: bool, sources: &[String]) -> Result<()> {
+    match run_query(query, is_gui, sources) {
         Ok(()) => Ok(()),
         Err(e) => {
             print_err(&format!("{:#}", e));

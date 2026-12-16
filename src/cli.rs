@@ -33,11 +33,15 @@ pub enum Commands {
     #[command(name = "rebuild")]
     Rebuild(RebuildArgs),
 
-    /// Search, install, and launch an app (nixpkgs, GitHub flake, or AppImage)
+    /// Search, install, and launch an app (nixpkgs, GitHub flake, AppImage, or .deb)
     #[command(name = "run", visible_alias = "run-gui")]
     Run {
-        /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL)
+        /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL, or local .deb/.appimage path)
         query: String,
+
+        /// Sources to search: nixpkgs, flake, appimage, deb (comma-separated or repeatable)
+        #[arg(short = 's', long = "source", value_delimiter = ',', action = clap::ArgAction::Append)]
+        sources: Vec<String>,
     },
 
     /// Open a shell with packages from search
@@ -45,6 +49,10 @@ pub enum Commands {
     Env {
         /// Package name, search query, alias, or flake ref (github:owner/repo, owner/repo, URL)
         query: String,
+
+        /// Sources to search: nixpkgs, flake, appimage, deb (comma-separated or repeatable)
+        #[arg(short = 's', long = "source", value_delimiter = ',', action = clap::ArgAction::Append)]
+        sources: Vec<String>,
     },
 
     /// Switch, list, or inspect OrbitOS modular desktop shells (end4-pC, midnight, dms, ii-vynx, noctalia)
